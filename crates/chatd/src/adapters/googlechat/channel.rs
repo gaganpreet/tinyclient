@@ -14,20 +14,26 @@
 //!
 //! The reconnect ladder (design §5.4), each step only after the one before failed:
 //! 1. The GET ended cleanly, went silent for 60 s, or broke mid-body: `next` opens a new GET with
-//!    the same SID and AID. Not a backoff.
+//!    the same SID and AID. Not a backoff. After a clean end (the server's, about every four
+//!    minutes) one `refreshCreds` follows the new GET. A GET that cannot reach the server is
+//!    tried twice more on the same SID (`t` = 2 at once, `t` = 3 after 6 s).
 //! 2. 400 (Unknown SID), 404 or 410 on the channel, or a broken chunk: `CallError::Restart`.
 //!    The caller runs `reconnect`, which does chooseServer and init again with the same
-//!    registration.
-//! 3. chooseServer or init refused, or the registration past its TTL: `reconnect` makes one new
-//!    bootstrap for a fresh registration, then tries once more.
+//!    registration, resuming the events watch from the last watermark held (live findings 2,
+//!    V10). If the server refuses the resume, the watch is replaced by a fresh one on a forward
+//!    POST and the caller catches up (`Channel::take_resume_refused`).
+//! 3. chooseServer or init refused, or the registration past its TTL: `reconnect` renews the
+//!    registration with one `paginated_world` call (field 9 = 1, live findings 2 V11) and tries
+//!    once more; only if that fails, one new bootstrap for a fresh registration, then once more.
 //! 4. Anything else is the caller's: `keep_connected` backs off.
 //!
-//! Wire shapes are from capture1 (live findings V5-V8). Three values in the watch are marked [U]:
-//! the capture showed their place, not their meaning, and this unit could not read the capture.
+//! Wire shapes are from our two captures (live findings V5-V10, live findings 3 F1-F10). Values
+//! whose place the captures showed but not their meaning are marked [U]: field 9 of a resumed
+//! watch, and chooseServer's field 2, which is left out.
 
-use super::boot::Registration;
+use super::boot::{self, Registration};
 use super::http::{Api, CallError};
-use super::schema::{ConversationRef, Event, WireView};
+use super::schema::{self, ConversationRef, Event, WireView};
 use super::arrays;
 use crate::adapters::Context;
 use serde_json::{json, Value};
@@ -55,15 +61,24 @@ const REPLY_MAX: u64 = 64 << 10;
 const COOKIES_MAX: usize = 64;
 /// A GET that ends with no byte this many times in a row is not a working session.
 const EMPTY_POLLS_MAX: u32 = 3;
+/// A long poll that cannot be opened is tried this many times on its SID (`t` = 1, 2, 3) before
+/// the session counts as lost, the third after this pause (the browser: 0 s, then 6.4 s, live
+/// findings 2 V10).
+const GET_ATTEMPTS: u32 = 3;
+const GET_RETRY_PAUSE: Duration = Duration::from_secs(6);
 
 /// The request host path when the registration's path is not `prod-dynamite-<region>` (V5).
 const REGION_FALLBACK: &str = "prod-04-us";
-/// `refreshCreds` goes out only when the server ends a long poll, and only when this long has
-/// passed since the session began or since the last one. The browser sends it every 240-280 s on
-/// a timer of its own (live findings 2); the server ends each poll after 241-247 s, so tying it
-/// to that end keeps the browser's pace with no timer of ours. A choice the user can revisit:
+/// `refreshCreds` goes out only when the server ends a long poll cleanly, right after the next
+/// poll is open, and never more than once in this long on one session. The browser sends it every
+/// 240-280 s on a timer of its own (live findings 2); the server ends each poll after 241-247 s,
+/// so tying it to that end keeps the browser's pace with no timer of ours, and the gap only
+/// guards against a server that ends polls far more often. A choice the user can revisit:
 /// whether the channel needs it at all is not known (live check L13).
-const REFRESH_CREDS_AFTER: Duration = Duration::from_secs(200);
+const REFRESH_CREDS_GAP: Duration = Duration::from_secs(200);
+/// Field 9 of a resumed events watch. The browser sent 2 after a 30 minute outage and 3 after a
+/// restart of its own (live findings 2, V10); what it means is not known [U].
+const RESUME_REASON: i64 = 2;
 /// The web client's own constants (live findings, "Constants from our own capture").
 const VER: &str = "8";
 const CVER: &str = "22";
@@ -96,6 +111,25 @@ fn timing() -> Timing {
         }
         None => TIMING,
     }
+}
+
+/// Where the events watch was in the stream: its id and the newest watermark of it held, the
+/// server time in µs that the 20 s batches and the watch's acceptance carry (live findings 2,
+/// V8). A new session's init asks to go on from there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume {
+    pub watch: u32,
+    pub watermark: i64,
+}
+
+/// A session made again by [`reconnect`].
+pub struct Reconnected {
+    pub channel: Channel,
+    /// The listing that came with a new registration (the renewal's `paginated_world` reply, or
+    /// the page's own copy), as the message's JSON text, so the repair need not ask again.
+    pub world: Option<String>,
+    /// The registration was renewed or a new page loaded: the stream's place may be lost.
+    pub renewed: bool,
 }
 
 /// Watch ids: one counter per adapter run, never reused, kept across channel sessions as the
@@ -134,8 +168,16 @@ pub struct Channel {
     typing: Option<(u32, String)>,
     /// The 8-character token of the session's `[[null,null,[S8]]]` frame, for `refreshCreds`.
     token: Option<String>,
-    /// When the session began, or `refreshCreds` was last sent.
-    refreshed: Instant,
+    /// When `refreshCreds` was last sent on this session.
+    refreshed: Option<Instant>,
+    /// The server ended the last poll cleanly: `refreshCreds` once the next one is open.
+    refresh_due: bool,
+    /// The events watch's id on this session.
+    events: u32,
+    /// The newest watermark of the events watch, µs (memory only).
+    watermark: Option<i64>,
+    /// The server refused to resume the events watch and it was replaced: the caller repairs.
+    resume_refused: bool,
     poll: Option<Poll>,
     /// Envelopes that arrived on the init reply, handed out by the first `next`.
     early: Vec<Vec<u8>>,
@@ -152,9 +194,11 @@ struct Poll {
 }
 
 impl Channel {
-    /// chooseServer, the init POST with the user events watch, and the first long poll.
-    pub fn open(api: &Api, registration: &Registration, watches: &WatchIds) -> Result<Channel, CallError> {
-        let result = Channel::open_at(api.base(), api.browser_headers(), registration, watches, timing());
+    /// chooseServer, the init POST with the user events watch, and the first long poll. With
+    /// `resume`, the watch goes on from that point; `again` marks a chooseServer after a lost
+    /// session, as the browser marks its retries (field 3 = now).
+    pub fn open(api: &Api, registration: &Registration, watches: &WatchIds, resume: Option<Resume>, again: bool) -> Result<Channel, CallError> {
+        let result = Channel::open_at(api.base(), api.browser_headers(), registration, watches, timing(), resume, again);
         if let Ok(channel) = &result {
             let cookies: Vec<&str> = channel.cookies.iter().map(String::as_str).collect();
             if !cookies.is_empty() {
@@ -173,6 +217,8 @@ impl Channel {
         registration: &Registration,
         watches: &WatchIds,
         timing: Timing,
+        resume: Option<Resume>,
+        again: bool,
     ) -> Result<Channel, CallError> {
         let stop = Arc::new(Stop::default());
         let config = ureq::Agent::config_builder()
@@ -197,15 +243,19 @@ impl Channel {
             watches: watches.clone(),
             typing: None,
             token: None,
-            refreshed: Instant::now(),
+            refreshed: None,
+            refresh_due: false,
+            events: 0,
+            watermark: None,
+            resume_refused: false,
             poll: None,
             early: Vec::new(),
             empty_polls: 0,
             cookies: Vec::new(),
         };
-        channel.choose_server()?;
-        channel.init()?;
-        channel.poll = Some(channel.long_poll()?);
+        channel.choose_server(again)?;
+        channel.init(resume)?;
+        channel.poll = Some(channel.open_poll()?);
         Ok(channel)
     }
 
@@ -234,13 +284,15 @@ impl Channel {
             if stopped() {
                 return Ok(None);
             }
-            let poll = match &mut self.poll {
-                Some(poll) => poll,
-                None => {
-                    let poll = self.long_poll()?;
-                    self.poll.insert(poll)
+            if self.poll.is_none() {
+                let poll = self.open_poll()?;
+                self.poll = Some(poll);
+                // The poll the server ended is replaced first; the refresh does not delay it.
+                if std::mem::take(&mut self.refresh_due) {
+                    self.refresh_creds();
                 }
-            };
+            }
+            let Some(poll) = self.poll.as_mut() else { continue };
             match poll.frames.next() {
                 Err(why) => {
                     self.poll = None;
@@ -248,7 +300,10 @@ impl Channel {
                 }
                 Ok(Some(text)) => {
                     let taken = self.take(&text)?;
-                    if !taken.envelopes.is_empty() {
+                    if taken.refused {
+                        self.replace_events_watch()?;
+                    }
+                    if !taken.envelopes.is_empty() || taken.refused {
                         return Ok(Some(taken.envelopes));
                     }
                     continue;
@@ -257,13 +312,13 @@ impl Channel {
             }
             match poll.body.read(&mut buf) {
                 Ok(0) => {
-                    // A clean end: the server closes a poll from time to time. A new GET with the
-                    // same SID and AID, unless the session keeps ending at once.
+                    // A clean end: the server closes a poll about every four minutes. A new GET
+                    // with the same SID and AID at once, unless the session keeps ending at once.
                     let got_bytes = poll.got_bytes;
                     self.poll = None;
                     if got_bytes {
                         self.empty_polls = 0;
-                        self.refresh_creds();
+                        self.refresh_due = true;
                     } else {
                         self.empty_polls += 1;
                         if self.empty_polls >= EMPTY_POLLS_MAX {
@@ -346,15 +401,38 @@ impl Channel {
         self.forward(&[remove_watch(old)])
     }
 
-    /// `refreshCreds` with the session's token, when the server has just ended a poll and
-    /// [`REFRESH_CREDS_AFTER`] has passed (live findings 2, F9). Best effort: a failure is only
-    /// logged, and the ladder deals with a session that then fails.
+    /// Where the events watch is in the stream, for the next session's init. `None` until the
+    /// watch was accepted or a watermark came.
+    pub fn resume_point(&self) -> Option<Resume> {
+        self.watermark.map(|watermark| Resume { watch: self.events, watermark })
+    }
+
+    /// True once after the server refused to resume the events watch: the watch was replaced by
+    /// a fresh one, and what happened in the gap must be caught up.
+    pub fn take_resume_refused(&mut self) -> bool {
+        std::mem::take(&mut self.resume_refused)
+    }
+
+    /// The resume was refused: one forward POST removes the old watch and adds a fresh one with
+    /// a new id, as the browser did after its 30 minute outage (live findings 2, V10).
+    fn replace_events_watch(&mut self) -> Result<(), CallError> {
+        let fresh = self.watches.next();
+        self.forward(&[remove_watch(self.events), events_watch(fresh, now_us(), &self.handle)])?;
+        self.events = fresh;
+        self.watermark = None;
+        self.resume_refused = true;
+        Ok(())
+    }
+
+    /// `refreshCreds` with the session's token, after the server ended a poll, at most once in
+    /// [`REFRESH_CREDS_GAP`] (live findings 2, F9). Best effort: a failure is only logged, and the
+    /// ladder deals with a session that then fails.
     fn refresh_creds(&mut self) {
         let Some(token) = self.token.clone() else { return };
-        if self.refreshed.elapsed() < REFRESH_CREDS_AFTER {
+        if self.refreshed.is_some_and(|at| at.elapsed() < REFRESH_CREDS_GAP) {
             return;
         }
-        self.refreshed = Instant::now();
+        self.refreshed = Some(Instant::now());
         let url = format!(
             "{}/punctual/{}/v1/refreshCreds?{}",
             self.base,
@@ -408,14 +486,14 @@ impl Channel {
         headers
     }
 
-    fn choose_server(&mut self) -> Result<(), CallError> {
+    fn choose_server(&mut self, again: bool) -> Result<(), CallError> {
         let url = format!(
             "{}/punctual/{}/v1/chooseServer?{}",
             self.base,
             self.region,
             encode_query(&[("key", self.key.clone())])
         );
-        let body = choose_server_body(&self.handle);
+        let body = choose_server_body(&self.handle, again.then(now_us));
         let reply = self.post(&url, "application/json+protobuf", &[], body, "chooseServer")?;
         let gsessionid = super::schema::chosen_server(&reply).unwrap_or_default();
         if gsessionid.is_empty() || gsessionid.len() > 512 {
@@ -425,9 +503,18 @@ impl Channel {
         Ok(())
     }
 
-    fn init(&mut self) -> Result<(), CallError> {
-        let watch = self.watches.next();
-        let map = events_watch(watch, now_us(), &self.handle);
+    fn init(&mut self, resume: Option<Resume>) -> Result<(), CallError> {
+        let map = match resume {
+            Some(resume) => {
+                self.events = resume.watch;
+                self.watermark = Some(resume.watermark);
+                resumed_events_watch(resume.watch, resume.watermark, &self.handle)
+            }
+            None => {
+                self.events = self.watches.next();
+                events_watch(self.events, now_us(), &self.handle)
+            }
+        };
         let url = self.channel_url(&[
             ("VER", VER.into()),
             ("gsessionid", self.gsessionid.clone()),
@@ -463,7 +550,38 @@ impl Channel {
         }
     }
 
-    fn long_poll(&mut self) -> Result<Poll, CallError> {
+    /// Opens the next long poll. A GET that cannot reach the server is tried again on the same
+    /// SID and AID with `t` = 2 at once and `t` = 3 after [`GET_RETRY_PAUSE`], as the browser did
+    /// (live findings 2, V10); only then does the session count as lost.
+    fn open_poll(&mut self) -> Result<Poll, CallError> {
+        let mut attempt = 1;
+        loop {
+            match self.long_poll(attempt) {
+                Err(CallError::Dropped(why)) if attempt < GET_ATTEMPTS => {
+                    tracing::debug!("googlechat: the long poll could not be opened (attempt {attempt}): {why}");
+                    if attempt >= 2 && self.pause(GET_RETRY_PAUSE) {
+                        return Err(CallError::Dropped("stopped".into()));
+                    }
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Waits, waking each tick to see whether the adapter was stopped. True when it was.
+    fn pause(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if self.stop.stopped() {
+                return true;
+            }
+            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
+        }
+        self.stop.stopped()
+    }
+
+    fn long_poll(&mut self, attempt: u32) -> Result<Poll, CallError> {
         let url = self.channel_url(&[
             ("VER", VER.into()),
             ("gsessionid", self.gsessionid.clone()),
@@ -474,7 +592,7 @@ impl Channel {
             ("CI", "0".into()),
             ("TYPE", "xmlhttp".into()),
             ("zx", zx()),
-            ("t", "1".into()),
+            ("t", attempt.to_string()),
         ]);
         let mut request = self.agent.get(&url);
         for (name, value) in self.request_headers(true) {
@@ -490,7 +608,6 @@ impl Channel {
         Ok(Poll { body: response.into_body().into_reader(), frames: Frames::default(), got_bytes: false })
     }
 
-    #[allow(dead_code, reason = "typing is stage 2")]
     /// One forward POST with these maps (design §5.3 item 5). The reply is not needed.
     fn forward(&mut self, maps: &[String]) -> Result<(), CallError> {
         self.rid += 1;
@@ -564,8 +681,12 @@ impl Channel {
         }
         if let Some(token) = taken.token.take() {
             self.token = Some(token);
-            self.refreshed = Instant::now();
         }
+        let ours = i64::from(self.events);
+        if let Some(newest) = taken.marks.iter().filter(|(watch, _)| *watch == ours).map(|(_, at)| *at).max() {
+            self.watermark = Some(self.watermark.map_or(newest, |held| held.max(newest)));
+        }
+        taken.refused = taken.refusals.contains(&ours);
         Ok(taken)
     }
 
@@ -576,23 +697,48 @@ impl Channel {
 }
 
 /// The later steps of the ladder (§5.4), after `next` answered `CallError::Restart`: chooseServer
-/// and init again with the same registration; if those are refused, or the registration is past
-/// its TTL, one new bootstrap for a fresh registration and one more try. `registration` is
-/// replaced when a bootstrap gave a new one. Any other error is for the caller's backoff. The
-/// caller repairs the gap afterwards (`sync::repair`, §5.6).
-pub fn reconnect(api: &Api, registration: &mut Registration, now_s: i64, watches: &WatchIds) -> Result<Channel, CallError> {
+/// and init again with the same registration, resuming from `resume`; if those are refused, or the
+/// registration is past its TTL, the registration is renewed with one `paginated_world` call and
+/// tried once more (live findings 2, change 9); only if that fails, one new bootstrap for a fresh
+/// registration and one more try. `registration` is replaced when either gave a new one. Any other
+/// error is for the caller's backoff. The caller repairs the gap afterwards when it must.
+pub fn reconnect(api: &Api, registration: &mut Registration, now_s: i64, watches: &WatchIds, resume: Option<Resume>) -> Result<Reconnected, CallError> {
     if !expired(registration, now_s) {
-        match Channel::open(api, registration, watches) {
+        match Channel::open(api, registration, watches, resume, true) {
+            Ok(channel) => return Ok(Reconnected { channel, world: None, renewed: false }),
             Err(CallError::Restart(_) | CallError::Refused(..)) => {}
-            other => return other,
+            Err(other) => return Err(other),
         }
+    }
+    match renew(api) {
+        Ok((fresh, world)) => {
+            *registration = fresh;
+            match Channel::open(api, registration, watches, resume, true) {
+                Ok(channel) => return Ok(Reconnected { channel, world: Some(world), renewed: true }),
+                Err(CallError::Restart(_) | CallError::Refused(..)) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_) | CallError::Limited { .. })) => return Err(err),
+        Err(err) => tracing::info!("googlechat: renewing the live registration failed: {}", crate::adapters::net::redact(&format!("{err:?}"))),
     }
     let boot = api.bootstrap()?;
     let Some(fresh) = boot.registration else {
         return Err(CallError::Dropped("Google Chat's page had no live registration.".into()));
     };
     *registration = fresh;
-    Channel::open(api, registration, watches)
+    Channel::open(api, registration, watches, resume, true).map(|channel| Reconnected { channel, world: boot.world, renewed: true })
+}
+
+/// A fresh registration without loading the page: `paginated_world` with field 9 = 1, whose reply
+/// holds one at field 10 (live findings 2, V11; live findings 3, D3). Also answers the reply's
+/// message as JSON text, a listing as current as the page's.
+pub fn renew(api: &Api) -> Result<(Registration, String), CallError> {
+    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
+    let reply = arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))?;
+    let fresh = boot::registration_in(&reply)
+        .ok_or_else(|| CallError::Dropped("Google Chat's listing held no new live registration.".into()))?;
+    Ok((fresh, reply.to_string()))
 }
 
 /// True when the registration has outlived its TTL (3600 s in the capture). Checked only when the
@@ -609,13 +755,21 @@ struct Taken {
     envelopes: Vec<Vec<u8>>,
     /// From `[[null,null,[S8]]]`, once per session: what `refreshCreds` sends back.
     token: Option<String>,
+    /// `(watch, µs)` from an accepted watch `[T,[["<TS>"]]]` and from a watermark batch
+    /// `[T,[null,null,["<TS>"]]]` (live findings 2, V8).
+    marks: Vec<(i64, i64)>,
+    /// Watches whose resume was refused: `[T,[null,null,null,null,[[1]]]]` (live findings 2, V8).
+    refusals: Vec<i64>,
+    /// The refusals include this session's events watch (set by `Channel::take`).
+    refused: bool,
 }
 
-/// One data array (V8). `["c", …]` opens the session; `["noop"]` and
-/// `[[null,null,[S8]]]` (once, at array id 1) carry nothing. Otherwise element 0 holds the watch
-/// entries `[T, payload, …]`: an accepted watch is `[[S]]`, a removed one `null`, presence
-/// `[null,null,[S]]` (none is held), and an event `[null, [item, …]]` whose items start with
-/// `[null, "<base64 envelope>", …]`.
+/// One data array (V8). `["c", …]` opens the session; `["noop"]` carries nothing, and
+/// `[[null,null,[S8]]]` (once per session) the token for `refreshCreds`. Otherwise element 0
+/// holds the watch entries `[T, payload, …]`: an accepted watch is `[["<TS>"]]` (its start
+/// watermark), a removed one `null`, a watermark batch entry `[null,null,["<TS>"]]`, a refused
+/// resume `[null,null,null,null,[[1]]]`, and an event `[null, [item, …]]` whose items start with
+/// `[null, "<base64 envelope>", …]` (live findings 2, V8).
 fn read_data(data: &Value, taken: &mut Taken) {
     match data.get(0) {
         Some(Value::String(tag)) if tag == "c" => {
@@ -632,7 +786,17 @@ fn read_data(data: &Value, taken: &mut Taken) {
         Some(Value::Array(outer)) => {
             for group in outer.iter().filter_map(Value::as_array) {
                 for entry in group.iter().filter_map(Value::as_array) {
-                    let Some(items) = entry.get(1).and_then(|payload| payload.get(1)).and_then(Value::as_array) else {
+                    let watch = entry.first().and_then(array_id);
+                    let payload = entry.get(1).and_then(Value::as_array);
+                    let Some(items) = payload.and_then(|payload| payload.get(1)).and_then(Value::as_array) else {
+                        let (Some(watch), Some(payload)) = (watch, payload) else { continue };
+                        let accepted = payload.first().and_then(|value| value.get(0)).and_then(array_id);
+                        let batch = payload.get(2).and_then(|value| value.get(0)).and_then(array_id);
+                        if let Some(at) = accepted.or(batch).filter(|at| *at > 0) {
+                            taken.marks.push((watch, at));
+                        } else if payload.get(4).is_some_and(|refusal| !refusal.is_null()) {
+                            taken.refusals.push(watch);
+                        }
                         continue;
                     };
                     for item in items {
@@ -680,9 +844,10 @@ fn events_path(handle: &str) -> Value {
     json!([["userTargeted"], [handle], ["events"]])
 }
 
-/// chooseServer's body (V5).
-fn choose_server_body(handle: &str) -> String {
-    json!([[null, null, null, [9, 5], null, [[EVENTS_TOPIC], [null, 1], [events_path(handle)]]], null, null, 0, 0])
+/// chooseServer's body (V5). After a lost session field 3 is the time in µs, as on the browser's
+/// retries (live findings 2, V10); its field 2, a float of unknown meaning, is left out [U].
+fn choose_server_body(handle: &str, again_at: Option<i64>) -> String {
+    json!([[null, null, null, [9, 5], null, [[EVENTS_TOPIC], [null, 1], [events_path(handle)]]], null, again_at, 0, 0])
         .to_string()
 }
 
@@ -691,7 +856,17 @@ fn choose_server_body(handle: &str) -> String {
 /// field 1 (now, in µs) are JSON numbers; fields 8 and 9 are `0, 1` on a fresh watch, and the
 /// entry has two more elements, `null, 1`.
 fn events_watch(id: u32, now_us: i64, handle: &str) -> String {
-    json!([[[id, [now_us, null, null, [9, 5], null, [[EVENTS_TOPIC], [null, 1], [events_path(handle)]], null, 0, 1], null, 1]]])
+    events_map(id, now_us, 0, 1, handle)
+}
+
+/// The events watch resumed on a new session (live findings 2, V10): the same id, field 1 = the
+/// last watermark held, fields 8 and 9 = `1, 2`.
+fn resumed_events_watch(id: u32, watermark: i64, handle: &str) -> String {
+    events_map(id, watermark, 1, RESUME_REASON, handle)
+}
+
+fn events_map(id: u32, from_us: i64, f8: i64, f9: i64, handle: &str) -> String {
+    json!([[[id, [from_us, null, null, [9, 5], null, [[EVENTS_TOPIC], [null, 1], [events_path(handle)]], null, f8, f9], null, 1]]])
         .to_string()
 }
 
@@ -703,7 +878,6 @@ fn typing_watch(id: u32, conversation: &str) -> String {
     json!([[[id, [null, null, null, [9, 5], null, [[TYPING_TOPIC], [1], [path]], null, null, 1]]]]).to_string()
 }
 
-#[allow(dead_code, reason = "typing is stage 2")]
 fn remove_watch(id: u32) -> String {
     json!([[[id, null, []]]]).to_string()
 }
@@ -1240,7 +1414,7 @@ mod tests {
     #[test]
     fn choose_server_names_the_handle_and_the_region_comes_from_the_registration() {
         assert_eq!(
-            choose_server_body("0123456789abcdef0123456789abcdef"),
+            choose_server_body("0123456789abcdef0123456789abcdef", None),
             r#"[[null,null,null,[9,5],null,[["user-targeted-changes"],[null,1],[[["userTargeted"],["0123456789abcdef0123456789abcdef"],["events"]]]]],null,null,0,0]"#
         );
         assert_eq!(region("/punctual/prod-dynamite-prod-09-xx/user-targeted-changes"), "prod-09-xx");
@@ -1251,6 +1425,13 @@ mod tests {
             r#"[[[1,[1700000000250000,null,null,[9,5],null,[["user-targeted-changes"],[null,1],[[["userTargeted"],["0123456789abcdef0123456789abcdef"],["events"]]]],null,0,1],null,1]]]"#
         );
         assert_eq!(remove_watch(2), r#"[[[2,null,[]]]]"#);
+        // Resumed: the same id, the watermark, 8 and 9 = 1, 2 (live findings 2, V10).
+        assert_eq!(
+            resumed_events_watch(3, 1_700_000_000_250_000, "0123456789abcdef0123456789abcdef"),
+            r#"[[[3,[1700000000250000,null,null,[9,5],null,[["user-targeted-changes"],[null,1],[[["userTargeted"],["0123456789abcdef0123456789abcdef"],["events"]]]],null,1,2],null,1]]]"#
+        );
+        // After a lost session chooseServer carries the time at field 3, as a number.
+        assert!(choose_server_body("0123456789abcdef0123456789abcdef", Some(1_700_000_000_250_000)).ends_with("]]]],null,1700000000250000,0,0]"));
     }
 
     #[test]
@@ -1266,7 +1447,20 @@ mod tests {
         ] {
             read_data(&serde_json::from_str(data).unwrap(), &mut taken);
         }
-        assert_eq!(taken, Taken { sid: Some("SIDfake1".into()), envelopes: vec![], token: Some("AAAAfake".into()) });
+        assert_eq!((taken.sid.as_deref(), taken.token.as_deref(), taken.envelopes.len()), (Some("SIDfake1"), Some("AAAAfake"), 0));
+        assert!(taken.marks.is_empty() && taken.refusals.is_empty(), "a value that is not a time is no watermark");
+        // Live findings 2, V8: an acceptance and a batch carry the server time; a refusal its own form.
+        let mut taken = Taken::default();
+        for data in [
+            r#"[[[["1",[["1700000000000001"]]]]]]"#,
+            r#"[[[["1",[null,null,["1700000000000005"]]],["4",[null,null,["1700000000000005"]]]]]]"#,
+            r#"[[[["6",[null,null,null,null,[[1]]]]]]]"#,
+        ] {
+            read_data(&serde_json::from_str(data).unwrap(), &mut taken);
+        }
+        assert_eq!(taken.marks, [(1, 1_700_000_000_000_001), (1, 1_700_000_000_000_005), (4, 1_700_000_000_000_005)]);
+        assert_eq!(taken.refusals, [6]);
+        assert!(taken.envelopes.is_empty());
         read_data(&serde_json::from_str(&event_data("1", b"\x0a\x03abc")).unwrap(), &mut taken);
         assert_eq!(taken.envelopes, vec![b"\x0a\x03abc".to_vec()]);
     }
@@ -1284,7 +1478,7 @@ mod tests {
             let mut byte = [0u8];
             let _ = stream.read(&mut byte);
         })]);
-        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK).unwrap();
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
         let got = channel.pump(&never).unwrap();
         assert_eq!(got, Some(vec![envelope]));
         let (gsessionid, sid, aid, rid, ofs) = channel.state();
@@ -1300,7 +1494,7 @@ mod tests {
         assert_eq!(choose.headers.get("x-goog-authuser").map(String::as_str), Some("0"));
         assert_eq!(choose.headers.get("origin").map(String::as_str), Some("https://chat.google.com"));
         assert!(!choose.headers.contains_key("x-framework-xsrf-token"));
-        assert_eq!(choose.body, choose_server_body("0123456789abcdef0123456789abcdef"));
+        assert_eq!(choose.body, choose_server_body("0123456789abcdef0123456789abcdef", None));
 
         let init = &calls[1];
         assert_eq!((init.method.as_str(), init.path.as_str()), ("POST", "/punctual/prod-09-xx/multi-watch/channel"));
@@ -1340,7 +1534,7 @@ mod tests {
             let mut byte = [0u8];
             let _ = stream.read(&mut byte);
         })]);
-        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK).unwrap();
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
         let started = Instant::now();
         assert_eq!(channel.pump(&never).unwrap(), None);
         assert!(started.elapsed() >= QUICK.silence);
@@ -1370,7 +1564,7 @@ mod tests {
                 let _ = stream.read(&mut byte);
             }),
         ]);
-        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK).unwrap();
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
         assert_eq!(channel.pump(&never).unwrap(), None);
         assert_eq!(channel.pump(&never).unwrap(), Some(vec![b"\x08\x06".to_vec()]));
         let polls: Vec<_> = all(&seen).into_iter().filter(|call| call.method == "GET").collect();
@@ -1390,23 +1584,23 @@ mod tests {
             }),
         ]);
         // The first poll is opened by `open` and is refused there.
-        match Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK) {
+        match Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false) {
             Err(CallError::Restart(_)) => {}
             other => panic!("expected a restart, got {:?}", other.err()),
         }
-        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK).unwrap();
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
         assert!(matches!(channel.pump(&never), Err(CallError::Restart(_))));
     }
 
     #[test]
     fn a_refused_choose_server_and_a_rate_limit_keep_their_class() {
         let (base, _) = fake(Box::new(|_, stream| reply(stream, 403, r#"{"error":"fake"}"#)));
-        assert!(matches!(Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK), Err(CallError::Refused(403, _))));
+        assert!(matches!(Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false), Err(CallError::Refused(403, _))));
         let (base, _) = fake(Box::new(|_, stream| {
             let _ = write!(stream, "HTTP/1.1 429 X\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }));
         assert!(matches!(
-            Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK),
+            Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false),
             Err(CallError::Limited { retry_after }) if retry_after == Duration::from_secs(7)
         ));
     }
@@ -1414,7 +1608,7 @@ mod tests {
     #[test]
     fn typing_watches_go_on_forward_posts_one_at_a_time() {
         let (base, seen) = standard(vec![]);
-        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK).unwrap();
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
         let rid = channel.state().3;
         let _ = all(&seen);
 
@@ -1457,7 +1651,7 @@ mod tests {
     fn a_stop_wakes_a_silent_read_within_a_tick() {
         let (base, _) = standard(vec![]);
         let timing = Timing { tick: Duration::from_millis(50), silence: Duration::from_secs(30) };
-        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), timing).unwrap();
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), timing, None, false).unwrap();
         let started = Instant::now();
         channel.stop.set(Box::new(move || started.elapsed() > Duration::from_millis(200)));
         assert_eq!(channel.pump(&|| started.elapsed() > Duration::from_millis(200)).unwrap(), None);
@@ -1469,5 +1663,115 @@ mod tests {
         let registration = registration();
         assert!(!expired(&registration, 1_700_000_000 + 3599));
         assert!(expired(&registration, 1_700_000_000 + 3600));
+    }
+
+    #[test]
+    fn a_server_ended_poll_is_replaced_at_once_and_refreshes_the_credentials_once() {
+        let body = |aid: u32| frame(&format!(r#"[[{aid},["noop"]]]"#));
+        let (base, seen) = standard(vec![
+            Box::new(move |_, stream| {
+                stream_head(stream);
+                chunk(stream, frame(r#"[[1,[[null,null,["AAAAfak1"]]]]]"#).as_bytes());
+                end(stream);
+            }),
+            Box::new(move |_, stream| {
+                stream_head(stream);
+                chunk(stream, body(2).as_bytes());
+                end(stream);
+            }),
+        ]);
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
+        // The silence of the third poll ends the last pump; it is ours, so it sends nothing.
+        for n in 0..3 {
+            match channel.pump(&never) {
+                Ok(None) => {}
+                other => panic!("pump {n}: {other:?}"),
+            }
+        }
+        let calls = all(&seen);
+        let refreshes: Vec<&Seen> = calls.iter().filter(|call| call.path.ends_with("/v1/refreshCreds")).collect();
+        assert_eq!(refreshes.len(), 1, "one refreshCreds for two ended polls");
+        let refresh = refreshes[0];
+        assert_eq!(refresh.body, r#"["AAAAfak1"]"#);
+        assert_eq!((refresh.query.get("key").map(String::as_str), refresh.query.get("gsessionid").map(String::as_str)), (Some("AAAAfakekey01"), Some("gsessfake01")));
+        assert!(!refresh.query.contains_key("SID"));
+        assert_eq!(refresh.headers.get("content-type").map(String::as_str), Some("application/json+protobuf"));
+        // It went out after the poll that replaced the ended one was opened.
+        let order: Vec<&str> = calls.iter().map(|call| if call.method == "GET" { "poll" } else if call.path.ends_with("refreshCreds") { "refresh" } else { "other" }).collect();
+        let first_refresh = order.iter().position(|kind| *kind == "refresh").unwrap();
+        assert_eq!(order.iter().filter(|kind| **kind == "poll").count(), 3);
+        assert!(order[..first_refresh].iter().filter(|kind| **kind == "poll").count() >= 2, "{order:?}");
+    }
+
+    #[test]
+    fn a_new_session_resumes_the_events_watch_and_a_refusal_replaces_it() {
+        let (base, seen) = standard(vec![Box::new(|_, stream| {
+            stream_head(stream);
+            chunk(stream, frame(r#"[[1,[[[["7",[null,null,null,null,[[1]]]]]]]]]"#).as_bytes());
+            let mut byte = [0u8];
+            let _ = stream.read(&mut byte);
+        })]);
+        let watches = WatchIds::default();
+        // Ids 1 to 7 went to earlier watches of this run, 7 to the events watch now resumed.
+        for _ in 0..7 {
+            watches.next();
+        }
+        let resume = Resume { watch: 7, watermark: 1_700_000_000_123_456 };
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &watches, QUICK, Some(resume), true).unwrap();
+        assert_eq!(channel.resume_point(), Some(resume));
+        let calls = all(&seen);
+        let choose: Value = serde_json::from_str(&calls[0].body).unwrap();
+        assert!(choose[2].as_i64().is_some_and(|at| (now_us() - at).abs() < 60_000_000), "chooseServer field 3: {choose}");
+        assert_eq!(calls[1].form().get("req0___data__"), Some(&resumed_events_watch(7, 1_700_000_000_123_456, "0123456789abcdef0123456789abcdef")));
+
+        // Refused: one forward POST removes watch 7 and adds a fresh 8, and the caller is told once.
+        assert_eq!(channel.pump(&never).unwrap(), Some(vec![]));
+        assert!(channel.take_resume_refused());
+        assert!(!channel.take_resume_refused());
+        assert_eq!(channel.resume_point(), None);
+        let posts: Vec<Seen> = all(&seen).into_iter().filter(|call| call.method == "POST").collect();
+        assert_eq!(posts.len(), 1);
+        let form = posts[0].form();
+        assert_eq!((form.get("count").map(String::as_str), form.get("ofs").map(String::as_str)), (Some("2"), Some("1")));
+        assert_eq!(form.get("req0___data__"), Some(&remove_watch(7)));
+        let fresh: Value = serde_json::from_str(&form["req1___data__"]).unwrap();
+        assert_eq!((fresh.pointer("/0/0/0"), fresh.pointer("/0/0/1/7"), fresh.pointer("/0/0/1/8")), (Some(&json!(8)), Some(&json!(0)), Some(&json!(1))));
+    }
+
+    #[test]
+    fn the_watermark_follows_the_events_watch_only() {
+        let (base, _seen) = standard(vec![Box::new(|_, stream| {
+            stream_head(stream);
+            chunk(stream, frame(r#"[[1,[[[["1",[["1700000000000010"]]]]]]],[2,[[[["1",[null,null,["1700000000000020"]]],["2",[null,null,["1700000000000090"]]]]]]]]"#).as_bytes());
+            let mut byte = [0u8];
+            let _ = stream.read(&mut byte);
+        })]);
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
+        assert_eq!(channel.resume_point(), None, "no point before the watch is accepted");
+        assert_eq!(channel.pump(&never).unwrap(), None);
+        assert_eq!(channel.resume_point(), Some(Resume { watch: 1, watermark: 1_700_000_000_000_020 }));
+    }
+
+    #[test]
+    fn a_poll_that_cannot_be_opened_is_tried_again_on_the_same_session_with_t_2() {
+        let (base, seen) = standard(vec![
+            // The connection closes before any answer, as a dropped network does.
+            Box::new(|_, stream| {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }),
+            Box::new(|_, stream| {
+                stream_head(stream);
+                chunk(stream, frame(r#"[[1,["noop"]]]"#).as_bytes());
+                let mut byte = [0u8];
+                let _ = stream.read(&mut byte);
+            }),
+        ]);
+        let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
+        assert_eq!(channel.pump(&never).unwrap(), None);
+        let polls: Vec<Seen> = all(&seen).into_iter().filter(|call| call.method == "GET").collect();
+        assert!(polls.len() >= 2, "{polls:?}");
+        assert_eq!((polls[0].query.get("t").map(String::as_str), polls[1].query.get("t").map(String::as_str)), (Some("1"), Some("2")));
+        assert_eq!(polls[1].query.get("SID").map(String::as_str), Some("SIDfake1"));
+        assert_eq!(channel.state().2, 1, "the retried poll was read");
     }
 }

@@ -161,6 +161,12 @@ fn init_data(html: &str, key: &str) -> Option<Value> {
     None
 }
 
+/// The registration record anywhere in a reply: `paginated_world` with field 9 = 1 carries a
+/// fresh `dfe.cr.rr` at its field 10 (live findings 2, V11), as the page's own copy does.
+pub fn registration_in(reply: &Value) -> Option<Registration> {
+    tagged(reply, "dfe.cr.rr", 0).and_then(registration)
+}
+
 /// The first array at or under `v` whose element 0 is the tag, searched depth first.
 fn tagged<'a>(v: &'a Value, tag: &str, depth: usize) -> Option<&'a Value> {
     let items = v.as_array()?;

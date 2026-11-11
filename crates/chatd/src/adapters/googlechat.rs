@@ -19,7 +19,12 @@
 //! Live events: Google's `/punctual/` multi-watch service on WebChannel (`channel.rs`):
 //! `chooseServer` gives a session, one init POST carries the one watch held (events for this
 //! user), then one long-poll GET at a time. The server ends each poll after about four minutes
-//! and a watermark arrives every 20 s, so a 60 s silence means a dead link.
+//! (then one `refreshCreds`, the only call tied to the stream) and a watermark arrives every
+//! 20 s, so a 60 s silence means a dead link. A lost session is chosen again and resumes the
+//! watch from the last watermark; when the server refuses that, or the registration had to be
+//! renewed (`paginated_world` with field 9 = 1, before any page load), the gap is caught up as
+//! the browser does: the listing, `catch_up_user`, and `catch_up_group` for the conversation on
+//! screen, one call each.
 //!
 //! What we do not send: the web client's `heartbeat` call. It reports whether the user is active
 //! (field 2 is 1 while the page sees input and 2 after half an hour without), and our second
@@ -58,7 +63,7 @@ mod wire;
 
 use super::{keep_connected, serve_commands, About, Command, Context, Failure, Members, Signed};
 use boot::Registration;
-use channel::{Channel, WatchIds};
+use channel::{Channel, Resume, WatchIds};
 use http::{Api, CallError};
 use protocol::{Capabilities, Link, Message};
 use schema::{ArrayView, ConversationRef, Event, EventKind, Source};
@@ -85,6 +90,12 @@ const RESTART_CEILING: Duration = Duration::from_secs(300);
 
 /// The pause after a history page, to stay well inside Google's limits (design §5.7).
 const PACE: Duration = Duration::from_millis(1500);
+/// The pause between the calls of one repair. The browser made its three within 1.6 s (live
+/// findings 2, V11).
+const REPAIR_GAP: Duration = Duration::from_millis(400);
+/// The most event envelopes one catch-up reply is read for: its own page size (2000 for the
+/// user, 500 for a conversation, live findings 2 V11). It is never asked for a second page.
+const CATCH_UP_MOST: usize = 2000;
 /// The most unread conversations warmed at connect (design §5.7).
 const WARM_MOST: usize = 5;
 /// The most previews asked for in one `Previews` command, one a second.
@@ -170,6 +181,9 @@ struct Held {
     newest: HashMap<String, (String, i64)>,
     /// Conversations a message arrived for that the tree did not have, already asked about once.
     unknown: HashSet<String>,
+    /// Per conversation, the newest conversation revision an event carried (envelope field 7),
+    /// µs: where `catch_up_group` starts (live findings 2, V11).
+    groups: HashMap<String, i64>,
 }
 
 impl Live {
@@ -219,7 +233,7 @@ impl Live {
         let Some(mut registration) = boot.registration else {
             return Failure::Dropped("Google Chat's page had no live registration".to_owned());
         };
-        let mut channel = match Channel::open(&self.api, &registration, &self.watches) {
+        let mut channel = match Channel::open(&self.api, &registration, &self.watches, None, false) {
             Ok(channel) => channel,
             Err(err) => return self.failure(err),
         };
@@ -230,6 +244,8 @@ impl Live {
         }
         tracing::info!("googlechat: connected (heartbeat {})", if SEND_HEARTBEAT { "on" } else { "off" });
         ctx.link(Link::Connected);
+        // Whether this session's gap was already repaired (a session from the page has none).
+        let mut repaired = true;
         loop {
             if ctx.stopped() {
                 channel.terminate();
@@ -245,30 +261,41 @@ impl Live {
                 Err(CallError::NeedsAttention(why)) => return self.attention(&why),
                 Err(err) => {
                     tracing::info!("googlechat: the live session ended: {}", super::net::redact(&format!("{err:?}")));
-                    channel = match self.restart(&mut registration) {
-                        Ok(channel) => channel,
+                    let resume = channel.resume_point();
+                    (channel, repaired) = match self.restart(&mut registration, resume) {
+                        Ok(restarted) => restarted,
                         Err(failure) => return failure,
                     };
                 }
+            }
+            // The server would not resume the stream where it was: what it missed is caught up.
+            if channel.take_resume_refused() && !std::mem::replace(&mut repaired, true) {
+                self.repair(None, &mut registration);
             }
         }
     }
 
     /// The reconnect ladder after the live session is lost (design §5.4, `channel::reconnect`),
-    /// with [`RESTART_FIRST`] to [`RESTART_CEILING`] between attempts, then the gap repair.
-    fn restart(&self, registration: &mut Registration) -> Result<Channel, Failure> {
+    /// with [`RESTART_FIRST`] to [`RESTART_CEILING`] between attempts. The new session resumes
+    /// the stream from `resume`; when it cannot (nothing to resume from, or a new registration),
+    /// the gap is repaired at once. Answers the session and whether it was repaired.
+    fn restart(&self, registration: &mut Registration, resume: Option<Resume>) -> Result<(Channel, bool), Failure> {
         let ctx = &self.ctx;
         let mut wait = RESTART_FIRST;
         loop {
             if ctx.stopped() {
                 return Err(Failure::Dropped("stopped".to_owned()));
             }
-            let pause = match channel::reconnect(&self.api, registration, crate::hub::now(), &self.watches) {
-                Ok(channel) => {
+            let pause = match channel::reconnect(&self.api, registration, crate::hub::now(), &self.watches, resume) {
+                Ok(reconnected) => {
                     self.save_cookies();
                     ctx.link(Link::Connected);
-                    self.repair();
-                    return Ok(channel);
+                    // A resumed stream misses nothing (live findings 2, V10): no repair then.
+                    let repair = resume.is_none() || reconnected.renewed;
+                    if repair {
+                        self.repair(reconnected.world.as_deref(), registration);
+                    }
+                    return Ok((reconnected.channel, repair));
                 }
                 Err(CallError::SignedOut(why)) => return Err(Failure::SignedOut(why)),
                 Err(CallError::NeedsAttention(why)) => return Err(self.attention(&why)),
@@ -287,21 +314,95 @@ impl Live {
         }
     }
 
-    /// After a new session: the listing again, and the newest page of the conversation on screen
-    /// (design §5.6). Not the browser's catch-up calls, which are not built.
-    fn repair(&self) {
-        let open = self
-            .ctx
+    /// Catches up a gap in the stream as the browser does after it reconnects (live findings 2,
+    /// V11, "Repair and catch-up"): the listing (`paginated_world` with field 9 = 1, or `world`
+    /// when the new registration came with one), then `catch_up_user` from the newest user
+    /// revision held to the listing's, then `catch_up_group` for the conversation on screen from
+    /// its newest revision held to its listing entry's. One call each, no further pages, and no
+    /// `list_topics` unless a range is unknown or a reply says it is not complete; then the open
+    /// conversation's newest page instead (rules 4 and 5: no crawl).
+    fn repair(&self, world: Option<&str>, registration: &mut Registration) {
+        let ctx = &self.ctx;
+        let open = ctx
             .watching()
             .conversation
             .as_ref()
-            .filter(|key| key.network == self.ctx.account.network && key.account == self.ctx.account.account)
-            .map(|key| key.id.clone());
-        match sync::repair(&self.api, &self.ctx, open.as_deref()) {
-            Ok(listed) => self.take_listing(listed),
-            Err(err) => tracing::info!("googlechat: the listing after a new session failed: {}", super::net::redact(&format!("{err:?}"))),
-        }
+            .filter(|key| key.network == ctx.account.network && key.account == ctx.account.account)
+            .map(|key| key.id.clone())
+            .filter(|id| ids::conversation_ref(id).is_some());
+        let (user_from, group_from) = {
+            let held = self.held();
+            let group = open.as_ref().and_then(|id| held.groups.get(id).copied().or_else(|| held.cursors.get(id).and_then(|cursor| cursor.revision)));
+            (held.user_revision, group)
+        };
+        let refreshed = match world {
+            Some(text) => sync::listing(&self.api, ctx, Some(text)).map(|listed| (listed, None)),
+            None => sync::renewed_listing(&self.api, ctx),
+        };
         self.save_cookies();
+        let listed = match refreshed {
+            Ok((listed, fresh)) => {
+                if let Some(fresh) = fresh {
+                    *registration = fresh;
+                }
+                listed
+            }
+            Err(err) => {
+                tracing::info!("googlechat: the listing after a new session failed: {}", super::net::redact(&format!("{err:?}")));
+                sync::queue_open(ctx, open.as_deref());
+                return;
+            }
+        };
+        let user_to = listed.user_revision;
+        let group_to = open.as_ref().and_then(|id| listed.cursors.iter().find(|(listed, _)| listed == id)).and_then(|(_, cursor)| cursor.newest);
+        self.take_listing(listed);
+
+        let mut complete = match (user_from, user_to) {
+            (Some(from), Some(to)) if from < to => {
+                !ctx.pause(REPAIR_GAP) && self.catch_up(schema::CATCH_UP_USER, None, schema::catch_up_user(&self.api.locale(), from, to))
+            }
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        let Some(open) = open else { return };
+        let conversation = ids::conversation_ref(&open).expect("checked above");
+        complete &= match (group_from, group_to) {
+            (Some(from), Some(to)) if from < to => {
+                let body = schema::catch_up_group(&self.api.locale(), &conversation, from, to);
+                !ctx.pause(REPAIR_GAP) && self.catch_up(schema::CATCH_UP_GROUP, Some(conversation.id()), body)
+            }
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        if !complete {
+            sync::queue_open(ctx, Some(&open));
+        }
+    }
+
+    /// One catch-up call; each event in its reply (field 2, envelopes as positional arrays with
+    /// the binary envelope's field numbers) goes the way a stream event goes. True when the reply
+    /// says it is complete (field 3 = 1).
+    fn catch_up(&self, method: &str, space: Option<&str>, body: String) -> bool {
+        let text = self.api.rpc(method, space, body);
+        self.save_cookies();
+        let reply = match text.and_then(|text| arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))) {
+            Ok(reply) => reply,
+            Err(err) => {
+                tracing::info!("googlechat: {method} failed: {}", super::net::redact(&format!("{err:?}")));
+                return false;
+            }
+        };
+        if arrays::tag(&reply) != Some(schema::TAG_CAUGHT_UP) {
+            tracing::info!("googlechat: {method} answered something else");
+            return false;
+        }
+        let view = ArrayView(&reply);
+        for envelope in view.msgs(2).into_iter().take(CATCH_UP_MOST) {
+            for event in Event::split(&envelope) {
+                self.apply(event);
+            }
+        }
+        view.int(3) == Some(1)
     }
 
     /// Google wants the user in a browser first. Said on the account, and nothing more is tried
@@ -331,9 +432,18 @@ impl Live {
     /// One event from the live channel.
     fn apply(&self, event: Event) {
         let ctx = &self.ctx;
-        if let Some(revision) = event.user_revision {
+        {
             let mut held = self.held();
-            held.user_revision = held.user_revision.max(Some(revision.at));
+            if let Some(revision) = event.user_revision {
+                held.user_revision = held.user_revision.max(Some(revision.at));
+            }
+            if let (Some(conversation), Some(revision)) = (&event.conversation, event.conversation_revision) {
+                let id = ids::conversation_id(conversation);
+                if held.groups.len() < HELD_MOST || held.groups.contains_key(&id) {
+                    let newest = held.groups.entry(id).or_insert(revision.at);
+                    *newest = (*newest).max(revision.at);
+                }
+            }
         }
         let stored = match &event.kind {
             EventKind::Posted(message) => {

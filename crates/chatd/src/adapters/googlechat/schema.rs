@@ -669,6 +669,10 @@ pub const PAGINATED_WORLD: &str = "paginated_world";
 pub const LIST_TOPICS: &str = "list_topics";
 pub const CREATE_TOPIC: &str = "create_topic";
 pub const MARK_GROUP_READSTATE: &str = "mark_group_readstate";
+pub const CATCH_UP_USER: &str = "catch_up_user";
+pub const CATCH_UP_GROUP: &str = "catch_up_group";
+/// The tag of both catch-up replies (live findings 2, V11).
+pub const TAG_CAUGHT_UP: &str = "dfe.cu.cu";
 
 /// Header field 2: the web client (LF V3; the spec's 2, iOS, is not what a browser sends).
 const CLIENT_WEB: i64 = 3;
@@ -746,19 +750,63 @@ pub fn new_message_id() -> String {
 
 /// `paginated_world` as the browser sends it when it refreshes the listing (live findings 3,
 /// D1): the header at field 1, not 100; the four sections of its smaller refresh, each a page of
-/// 30; the include flags `[4,2,5,6,7,3]` at field 4; field 9 = 0, and no field 10. The body holds
+/// 30; the include flags `[4,2,5,6,7,3]` at field 4; field 9, and no field 10. The body holds
 /// no account data, so it is the same for everyone. The reply's field 4 holds every conversation
 /// of the account whatever the sections ask (D2).
+///
+/// `renew` sets field 9 to 1, as the browser does after it reconnects (live findings 2, V11; live
+/// findings 3, D3): the reply then also holds a fresh registration (`dfe.cr.rr`) at field 10, so
+/// a registration past its TTL is renewed without loading the page. The browser sent 9 = 1 with
+/// its 33 sections; the same four sections are sent here (D3: "same section list as D1 will do").
 ///
 /// The browser's first listing at page load sends 33 sections; the page itself carries a copy of
 /// that reply (`boot::Boot::world`), so it is never asked for. This smaller form is the only other
 /// one the browser was seen to send.
-pub fn paginated_world(locale: &str) -> String {
+pub fn paginated_world(locale: &str, renew: bool) -> String {
     let mut body = Body::new();
     body.msg(1, header(locale, Trace::Read));
     body.list(2, refresh_sections());
     body.list(4, [4, 2, 5, 6, 7, 3].map(Value::from));
-    body.int(9, 0);
+    body.int(9, i64::from(renew));
+    body.finish()
+}
+
+/// The page sizes of `catch_up_user` (fields 2 and 3) and `catch_up_group` (3 and 4), as the
+/// browser sends them (live findings 2, V11).
+pub const CATCH_UP_USER_PAGE: i64 = 2000;
+pub const CATCH_UP_GROUP_PAGE: i64 = 500;
+
+/// `catch_up_user` (live findings 2, V11): the user's events between two user revisions. 1 =
+/// `[from, to]` in µs as numbers (from = the newest user revision held, to = `paginated_world`
+/// field 3), 2 and 3 = 2000, 4 = `[8]` (meaning not known, copied), 100 the header with no trace
+/// id. It names no conversation.
+pub fn catch_up_user(locale: &str, from: i64, to: i64) -> String {
+    let mut body = Body::new();
+    body.msg(1, |range| {
+        range.long(1, from);
+        range.long(2, to);
+    });
+    body.int(2, CATCH_UP_USER_PAGE);
+    body.int(3, CATCH_UP_USER_PAGE);
+    body.list(4, [Value::from(8)]);
+    body.msg(100, header(locale, Trace::Read));
+    body.finish()
+}
+
+/// `catch_up_group` (live findings 2, V11): one conversation's events between two of its
+/// revisions. 1 = the conversation, 2 = `[from, to]` in µs (from = the newest revision held for
+/// it, to = its listing entry's field 3), 3 and 4 = 500, 5 = `[1, 78]` (copied), 100 the header.
+pub fn catch_up_group(locale: &str, conversation: &ConversationRef, from: i64, to: i64) -> String {
+    let mut body = Body::new();
+    body.msg(1, |c| conversation.write(c));
+    body.msg(2, |range| {
+        range.long(1, from);
+        range.long(2, to);
+    });
+    body.int(3, CATCH_UP_GROUP_PAGE);
+    body.int(4, CATCH_UP_GROUP_PAGE);
+    body.list(5, [Value::from(1), Value::from(78)]);
+    body.msg(100, header(locale, Trace::Read));
     body.finish()
 }
 
@@ -1294,7 +1342,7 @@ mod tests {
 
     #[test]
     fn paginated_world_puts_the_header_at_field_1_and_sends_the_browsers_four_sections() {
-        let body = fields(&paginated_world("en"));
+        let body = fields(&paginated_world("en", false));
         assert_header(arrays::field(&body, 1).unwrap(), false);
         let sections = arrays::field(&body, 2).unwrap().as_array().unwrap();
         assert_eq!(sections.len(), 4);
@@ -1308,6 +1356,10 @@ mod tests {
         assert_eq!(arrays::field(&body, 9), Some(&json!(0)));
         assert_eq!(arrays::field(&body, 10), None);
         assert_eq!(arrays::field(&body, 100), None);
+        // Renewing differs only in field 9 (live findings 2, V11).
+        let renew = fields(&paginated_world("en", true));
+        assert_eq!(arrays::field(&renew, 9), Some(&json!(1)));
+        assert_eq!(arrays::field(&renew, 2), arrays::field(&body, 2));
     }
 
     #[test]
@@ -1681,6 +1733,19 @@ mod tests {
     }
 
     #[test]
+    fn the_catch_up_calls_send_the_range_as_numbers_and_the_browsers_page_sizes() {
+        let user = fields(&catch_up_user("en", T0, T0 + 5));
+        assert_eq!(arrays::field(&user, 1), Some(&json!([T0, T0 + 5])));
+        assert_eq!((arrays::field(&user, 2), arrays::field(&user, 3), arrays::field(&user, 4)), (Some(&json!(2000)), Some(&json!(2000)), Some(&json!([8]))));
+        assert_header(arrays::field(&user, 100).unwrap(), false);
+        let group = fields(&catch_up_group("en", &ConversationRef::Space(SPACE.into()), T0, T0 + 5));
+        assert_eq!(arrays::field(&group, 1), Some(&json!([[SPACE]])));
+        assert_eq!(arrays::field(&group, 2), Some(&json!([T0, T0 + 5])));
+        assert_eq!((arrays::field(&group, 3), arrays::field(&group, 4), arrays::field(&group, 5)), (Some(&json!(500)), Some(&json!(500)), Some(&json!([1, 78]))));
+        assert_header(arrays::field(&group, 100).unwrap(), false);
+    }
+
+    #[test]
     fn paginated_world_is_the_captured_body_to_the_byte() {
         // The header at 1, the four sections of the browser's refresh, the include flags at 4,
         // 9 = 0 and no 10 (live findings 3, D1), written out as the capture shows it.
@@ -1695,7 +1760,7 @@ mod tests {
              ],null,[4,2,5,6,7,3],null,null,null,null,0]",
             n(11), n(4), n(6), n(4), n(4), n(16), n(4), n(16), n(4)
         );
-        assert_eq!(paginated_world("en"), expected);
+        assert_eq!(paginated_world("en", false), expected);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! The listing is `paginated_world`'s flat item list (field 4), which holds every conversation of
 //! the account (live findings V12: 8 entries, every conversation, while each section response
 //! held none). The page itself carries a copy (`dfe.w.pw` in `ds:0`, V1), so the first listing
-//! costs no call. A later refresh asks for one section of 30, not the browser's 33.
+//! costs no call. A later refresh asks for the browser's four-section form, not its 33 sections.
 //!
 //! The tree: one Space per account, named after the network, with a "Spaces" group for named
 //! spaces and one `GroupKind::Directs` group for DMs and group conversations, as a Slack
@@ -16,6 +16,7 @@
 //! the listing is decoded once and the parsed value dropped at once (bounded memory).
 
 use super::arrays::{self, Fault};
+use super::boot::{self, Registration};
 use super::http::{Api, CallError};
 use super::ids;
 use super::schema::{self, ConversationRef, UserRef};
@@ -61,6 +62,9 @@ pub struct Cursor {
     pub last_read: Option<i64>,
     /// Entry 2.1, µs: the conversation revision. `list_topics` field 10.
     pub revision: Option<i64>,
+    /// Entry 3, µs: the conversation's newest activity, the end of a `catch_up_group` range
+    /// (live findings 2, V11).
+    pub newest: Option<i64>,
 }
 
 /// Writes the tree and the counts to the store. `inline` is the bootstrap's copy of the listing
@@ -88,20 +92,23 @@ pub struct Partner {
     pub conversation: String,
 }
 
-/// After a new channel session or a new bootstrap: one listing refresh, then the newest page of
-/// `open`, the conversation on screen, if any. Other conversations are read when opened.
-///
-/// This is the stand-in design §5.6 names until catch-up is built (V11): the refresh brings
-/// the counts and the order, and the newest page is asked through `Command::Backfill`, so the
-/// command thread fetches it with the same pacing as any other history.
-pub fn repair(api: &Api, ctx: &Context, open: Option<&str>) -> Result<Listed, CallError> {
-    let listed = listing(api, ctx, None)?;
-    queue_open(ctx, open);
-    Ok(listed)
+/// The listing refresh that starts a repair (live findings 2, V11): `paginated_world` with field
+/// 9 = 1, as the browser sends it after a reconnect. Its reply also holds a fresh registration at
+/// field 10, answered so the channel's next session uses it.
+pub fn renewed_listing(api: &Api, ctx: &Context) -> Result<(Listed, Option<Registration>), CallError> {
+    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
+    let value = arrays::reply(&text).map_err(refused)?;
+    drop(text);
+    let fresh = boot::registration_in(&value);
+    let world = World::read(&value, &ctx.account.account).ok_or_else(|| CallError::Dropped("Google Chat's conversation list could not be read".into()))?;
+    drop(value);
+    let listed = publish(ctx, &world).map_err(|why| CallError::Dropped(format!("the conversation list was not stored: {why}")))?;
+    Ok((listed, fresh))
 }
 
-/// Asks the command thread for the newest page of the open conversation, if it is one of ours.
-fn queue_open(ctx: &Context, open: Option<&str>) {
+/// Asks the command thread for the newest page of the open conversation, if it is one of ours:
+/// what a repair falls back on when catching up cannot cover the gap (the old design §5.6).
+pub fn queue_open(ctx: &Context, open: Option<&str>) {
     if let Some(open) = open.filter(|id| ids::conversation_ref(id).is_some()) {
         let _ = ctx.commands.send(Command::Backfill(open.to_owned()));
     }
@@ -132,7 +139,7 @@ pub fn name_direct(ctx: &Context, conversation_id: &str, name: &str) -> rusqlite
 
 /// One one-section `paginated_world` call.
 fn fetch(api: &Api, me: &str) -> Result<World, CallError> {
-    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale()))?;
+    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), false))?;
     let value = arrays::reply(&text).map_err(refused)?;
     World::read(&value, me).ok_or_else(|| CallError::Dropped("Google Chat's conversation list could not be read".into()))
 }
@@ -223,6 +230,7 @@ impl Entry {
             cursor: Cursor {
                 last_read: num(state(2)).filter(|&at| at > 0),
                 revision: arrays::field(item, 2).and_then(|revision| num(arrays::field(revision, 1))).filter(|&at| at > 0),
+                newest: num(arrays::field(item, 3)).filter(|&at| at > 0),
             },
         })
     }
@@ -611,7 +619,8 @@ mod tests {
         let listed = publish(&ctx, &world).unwrap();
         assert_eq!(listed.user_revision, Some(NOW));
         let fernhill = listed.cursors.iter().find(|(id, _)| id == "s.AAAAfake02").map(|(_, cursor)| *cursor).unwrap();
-        assert_eq!(fernhill, Cursor { last_read: Some(NOW - HOUR), revision: Some(NOW - 5 * HOUR) });
+        assert_eq!((fernhill.last_read, fernhill.revision), (Some(NOW - HOUR), Some(NOW - 5 * HOUR)));
+        assert!(fernhill.newest.is_some());
         assert!(listed.unread.contains(&"s.AAAAfake02".to_owned()));
         assert!(!listed.unread.contains(&"s.AAAAfake03".to_owned()), "nothing unread there");
     }
