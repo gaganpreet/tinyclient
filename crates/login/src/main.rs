@@ -13,22 +13,24 @@
 //! `--at X,Y` centres the window on that point, given in points from the top left of the main
 //! display: the middle of the window that asked for the sign-in.
 //!
-//! `messages` uses an installed Chrome, Edge or Chromium with a disposable private profile.
-//! It prints `{cookies:{...},user_agent:...}` after Google's account page reaches Messages'
-//! config endpoint, then destroys the profile. It accepts `--at` but the external browser
-//! chooses its own placement. No existing browser profile is opened or read.
-//!
-//! `googlechat` is accepted but not built yet: it exits 3.
+//! `messages` and `googlechat` use an installed Chrome, Edge or Chromium with a disposable
+//! private profile (`google.rs`). Each prints `{cookies:{...},user_agent:...,locale:...}` once
+//! Google's sign-in page has gone on to the app (Messages' config endpoint, or a loaded
+//! chat.google.com page), then destroys the profile. Messages keeps its named cookies; Google
+//! Chat keeps every cookie the browser would send to chat.google.com. Both accept `--at` but the
+//! external browser chooses its own placement. No existing browser profile is opened or read.
 //!
 //! Exit status: 0 with the session; 1 the user closed the window; 3 the page could not be
 //! loaded; 4 the user closed a window showing that their organization blocks this sign-in;
-//! 5 Slack's web client opened signed in but the browser holds no token to read; 64 bad
-//! arguments.
+//! 5 Slack's web client opened signed in but the browser holds no token to read, or a Google
+//! app opened without the cookies it needs; 64 bad arguments.
 //! CONTRACT: chatd's `sign_in` reads every failure as "sign-in was cancelled" and passes no
 //! `--at`; both are there for it to use.
 
 
 pub(crate) use login::teams;
+mod google;
+mod googlechat;
 mod messages;
 mod device_approval;
 
@@ -54,8 +56,8 @@ fn main() {
         device_approval::run(&args[1]);
         return;
     }
-    if args.first().map(String::as_str) == Some("--messages-browser-cleanup") {
-        messages::cleanup_worker(&args);
+    if args.first().map(String::as_str) == Some(google::CLEANUP_FLAG) {
+        google::cleanup_worker(&args, &[messages::TARGET.prefix, googlechat::TARGET.prefix]);
         return;
     }
     let network = match args.first().map(String::as_str) {
@@ -69,18 +71,15 @@ fn main() {
             std::process::exit(USAGE);
         }
     };
-    if network == "messages" {
+    if network == "messages" || network == "googlechat" {
         if let Err(why) = parse_at(&args) {
             tracing::warn!("tinyclient-login: {why}");
             std::process::exit(USAGE);
         }
-        messages::run();
-    }
-    // Known, so chatd's argument is not called bad, but the Chrome sign-in for Google Chat is
-    // not built yet. It ends the way a page that could not load ends.
-    if network == "googlechat" {
-        tracing::warn!("tinyclient-login: Google Chat sign-in is not built yet");
-        std::process::exit(LOAD_FAILED);
+        if network == "messages" {
+            messages::run();
+        }
+        googlechat::run();
     }
     let site = match network {
         "slack" => SLACK,
