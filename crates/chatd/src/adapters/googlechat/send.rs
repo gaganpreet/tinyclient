@@ -2,8 +2,8 @@
 //! typing later.
 //!
 //! Both calls are written as the web client wrote them in our capture (live findings V3, V13b,
-//! V16): a positional JSON array body built by `schema` (the one place the request header is
-//! made), with a random trace id on these writes, and `x-goog-chat-space-id` naming the
+//! V16): a positional JSON array body built by `schema` (the one place the common header is
+//! made), with a random call stamp on these writes, and `x-goog-chat-space-id` naming the
 //! conversation.
 //!
 //! A new message gets an id we choose: 11 characters of `[A-Za-z0-9_-]` in `create_topic` field
@@ -98,7 +98,7 @@ pub fn sent_message<'a, S: Source<'a>>(account: &AccountKey, reply: &S, id: &str
         .and_then(|message| convert::read(&message))
         .and_then(|parts| convert::to_message(account, &parts));
     let mut message = stored.unwrap_or_else(|| {
-        // The thread's create time (15) or sort time (2), else now.
+        // The thread's create time (15) or ordering time (2), else now.
         let micros = thread
             .as_ref()
             .and_then(|thread| thread.int(15).or_else(|| thread.int(2)))

@@ -220,7 +220,7 @@ pub fn flag(v: &Value) -> Option<bool> {
     }
 }
 
-/// How the request header at field 100 is written: at its place in the array, after 99
+/// How the common header at field 100 is written: at its place in the array, after 99
 /// entries of `null`, or in a final object `{"100": …}`. A reader takes both (spec §4), so the
 /// choice only decides whether we look like the browser.
 ///
@@ -321,7 +321,7 @@ impl Body {
         Value::Array(items)
     }
 
-    /// The JSON text. Field 100 (the request header) is written the way the web client writes it.
+    /// The JSON text. Field 100 (the common header) is written the way the web client writes it.
     pub fn finish(self) -> String {
         self.into_value().to_string()
     }
@@ -694,7 +694,7 @@ mod tests {
     #[test]
     fn a_tagged_section_inside_a_tagged_reply_reads_by_field() {
         // The shape of a paginated_world reply (live findings V12): sections tagged `dfe.w.ws`
-        // at field 1, a token at 2, the user revision at 3 and the flat list at 4. Invented values.
+        // at field 1, a token at 2, the account revision at 3 and the flat list at 4. Invented values.
         let message = reply(concat!(
             ")]}'\n[[\"dfe.w.pw\",[[\"dfe.w.ws\",null,null,null,[1,2],null,\"tokenfake01\"]],",
             "\"ctokfake0001\",[\"1762800000000000\"],[[[[\"AAAAfake01\"]]]]]]"

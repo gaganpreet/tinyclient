@@ -18,7 +18,7 @@
 #[path = "support/googlechat_fake.rs"]
 mod fake;
 
-use fake::{field, int, Fake, Page as FakePage, Poll, Push, Reply, ADA, BO, CHANNEL_TOKEN, DM_ADA, FERNHILL, HANDLE, HIDDEN, INVITED, KEY, LOCALE, ME, ME_NAME, ORCHARD, REGISTRATION};
+use fake::{field, int, Fake, Page as FakePage, Poll, Push, Reply, ADA, BO, CHANNEL_TOKEN, DM_ADA, FERNHILL, HANDLE, HIDDEN, OUTSIDE, KEY, LOCALE, ME, ME_NAME, ORCHARD, REGISTRATION};
 use protocol::{
     read_frame, write_frame, AccountKey, Change, ChatStream, Conversation, ConversationKind, Key, Link, Message, Network, Page, Request, Response,
     SendState, SignInInput, SignInStep, Watching,
@@ -136,7 +136,7 @@ fn the_fake_answers_rpcs_as_tagged_arrays_and_refuses_a_wrong_token() {
     assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "threads come oldest first (V13a)");
     let recorded = fake.rpc("list_topics");
     assert_eq!((recorded[0].counter(), recorded[0].conversation().as_deref()), (Some(1), Some(DM_ADA)));
-    assert_eq!(recorded[0].request_header().unwrap()[3], LOCALE);
+    assert_eq!(recorded[0].common_fields().unwrap()[3], LOCALE);
 
     // A stale token is refused as the web client sees an error: `er`, 403 at field 5, 7 at 9.
     let refused = call("list_topics", 2, "fakeXSRF0099", &list_topics_body(DM_ADA));
@@ -508,9 +508,9 @@ fn connecting_lists_the_conversations_from_the_page_and_opens_one_long_poll() {
     assert_ne!(orchard.kind, ConversationKind::Direct);
     let fernhill = row(FERNHILL).unwrap();
     assert_eq!((fernhill.title.as_str(), fernhill.unread), ("Fernhill Collective", 0));
-    // Hidden and not joined are left out (design §3.4 U5).
+    // Hidden, and one the user is not in, are left out (design §3.4 U5).
     assert!(row(HIDDEN).is_none_or(|row| row.hidden), "the hidden direct message is shown");
-    assert!(row(INVITED).is_none(), "a space I have not joined is listed");
+    assert!(row(OUTSIDE).is_none(), "a space I am not in is listed");
     assert!(world.fake.rpc("paginated_world").is_empty(), "the listing was asked for although the page had it");
 
     // Connecting is one page, one chooseServer, one init and one long poll; nothing else on
@@ -581,18 +581,18 @@ fn every_rpc_counts_up_carries_the_token_and_the_header_and_names_its_conversati
         assert!(call.header("referer").is_some_and(|referer| origins.iter().any(|known| referer == format!("{known}/"))), "{method}: referer");
         assert_eq!(call.header("accept-language"), Some(LOCALE));
         assert!(call.header("x-goog-encode-response-if-executable").is_none() && call.param("alt").is_none() && call.param("key").is_none());
-        // The header: [trace, 3, 1, locale, capabilities] (V3); a trace id only on writes.
-        let header = call.request_header().unwrap_or_else(|| panic!("{method} has no request header"));
+        // The header: [stamp, 3, 1, locale, capabilities] (V3); a call stamp only on writes.
+        let header = call.common_fields().unwrap_or_else(|| panic!("{method} has no common header"));
         assert_eq!((field(&header, 2).and_then(int), field(&header, 3).and_then(int), field(&header, 4)), (Some(3), Some(1), Some(&json!(LOCALE))), "{method}");
         assert_eq!(field(&header, 5).and_then(Value::as_array).map(Vec::len), Some(78), "{method}: the capability array");
-        // A write's trace id is 18 to 20 digits, written as text since 20 digits pass i64.
-        let trace = field(&header, 1).cloned().unwrap_or(Value::Null);
+        // A write's call stamp is 18 to 20 digits, written as text since 20 digits pass i64.
+        let stamp = field(&header, 1).cloned().unwrap_or(Value::Null);
         match method {
             "create_topic" | "mark_group_readstate" => assert!(
-                trace.as_str().is_some_and(|id| (18..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0')),
-                "{method} has no trace id: {trace}"
+                stamp.as_str().is_some_and(|id| (18..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0')),
+                "{method} has no call stamp: {stamp}"
             ),
-            _ => assert_eq!(int(&trace), Some(0), "{method} has a trace id"),
+            _ => assert_eq!(int(&stamp), Some(0), "{method} has a call stamp"),
         }
         // `x-goog-chat-space-id` only on calls about one conversation, and it names that one.
         match call.conversation() {
@@ -1100,15 +1100,15 @@ fn messages_for_conversations_the_tree_lacks_bring_one_listing_however_many_come
     world.settled(Duration::from_secs(2));
     let (listings, aid) = (world.fake.rpc("paginated_world").len(), world.fake.aid());
 
-    // A space not joined (never listed) twice, and two more the listing does not hold.
-    world.fake.push_message(INVITED, "fakeMsg0701", ADA, "Join us?");
+    // A space the user is not in (never listed) twice, and two more the listing does not hold.
+    world.fake.push_message(OUTSIDE, "fakeMsg0701", ADA, "Join us?");
     world.fake.push_message("AAAAfakeX1", "fakeMsg0702", ADA, "Over here.");
     world.fake.push_message("AAAAfakeX2", "fakeMsg0703", BO, "And here.");
-    world.fake.push_message(INVITED, "fakeMsg0704", ADA, "Still there?");
+    world.fake.push_message(OUTSIDE, "fakeMsg0704", ADA, "Still there?");
     world.until("the four messages to be read", || (world.fake.aid() >= aid + 4).then_some(()));
     world.settled(Duration::from_secs(2));
     assert_eq!(world.fake.rpc("paginated_world").len(), listings + 1, "one listing for all of them");
-    assert!(world.conversation(&ours(INVITED)).is_none(), "a space I have not joined was listed");
+    assert!(world.conversation(&ours(OUTSIDE)).is_none(), "a space I am not in was listed");
 }
 
 #[test]

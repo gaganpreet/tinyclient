@@ -3,8 +3,8 @@
 //! as a positional JSON array (an `/api` reply).
 //!
 //! Field numbers are the specification's (spec §6-§9), checked against our own capture where it
-//! reached (live findings, "LF"). Where the two differ the capture wins: the request header is
-//! `[trace, 3, 1, locale, capabilities]` (LF V3), `list_topics` threads come oldest first (LF
+//! reached (live findings, "LF"). Where the two differ the capture wins: the common header is
+//! `[stamp, 3, 1, locale, capabilities]` (LF V3), `list_topics` threads come oldest first (LF
 //! V13a), `create_topic` carries our id in field 7 and no field 4 (LF V16), and an event
 //! envelope's payloads sit in field 8 with their kind at payload field 12 (LF V22).
 //!
@@ -159,8 +159,8 @@ impl ConversationRef {
         }
     }
 
-    pub fn is_dm(&self) -> bool {
-        matches!(self, ConversationRef::Dm(_))
+    pub fn is_space(&self) -> bool {
+        matches!(self, ConversationRef::Space(_))
     }
 
     /// Writes this ref into `body` as the message it is.
@@ -215,13 +215,14 @@ impl UserRef {
     }
 }
 
-/// The server's position in the event stream, kept to catch up after a reconnect. A read
-/// revision is `[TS]`; a write revision `[TS now, TS previous]` (LF V16, spec §8.2).
+/// The server's position in the event stream, kept to catch up after a reconnect. The listing
+/// and `list_topics` give one stamp, `[TS]`; a send's reply and each stream event give two,
+/// `[TS now, TS previous]` (LF V16, live findings 2 V11).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Revision {
     /// µs.
     pub at: i64,
-    /// µs; only on a write revision.
+    /// µs; only where the reply gives two stamps.
     pub previous: Option<i64>,
 }
 
@@ -247,7 +248,9 @@ pub struct ReadState {
     pub hidden_at: Option<i64>,
     /// 15.
     pub blocked: bool,
-    /// 16: 1 invited, 2 joined, 3 not a member, 4 failed. Absent means unknown.
+    /// 16: whether the user is in it. 2 is read as a member; absent (or 0) is taken as a member
+    /// too, since the listing holds the user's own conversations. Other values: not seen in our
+    /// captures, and such a conversation is left out.
     pub membership: Option<i64>,
     /// 18, µs.
     pub marked_unread_at: Option<i64>,
@@ -255,11 +258,9 @@ pub struct ReadState {
     pub last_message: Option<i64>,
 }
 
-/// Membership states at read state field 16 (spec §6.2).
+/// Read state field 16 for a conversation the user is in.
 #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
-pub const MEMBERSHIP_INVITED: i64 = 1;
-#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
-pub const MEMBERSHIP_JOINED: i64 = 2;
+pub const IN_CONVERSATION: i64 = 2;
 
 impl ReadState {
     pub fn read<'a>(s: &impl Source<'a>) -> ReadState {
@@ -275,17 +276,18 @@ impl ReadState {
         }
     }
 
-    /// Whether the conversation goes in the tree: not hidden, not blocked, and joined (an absent
-    /// state is taken as joined, since the listing holds the user's own conversations).
+    /// Whether the conversation goes in the tree: not hidden, not blocked, and the user is in it
+    /// (field 16 absent or [`IN_CONVERSATION`]).
     #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
     pub fn shown(&self) -> bool {
-        self.hidden_at.is_none() && !self.blocked && self.membership.is_none_or(|m| m == MEMBERSHIP_JOINED)
+        self.hidden_at.is_none() && !self.blocked && self.membership.is_none_or(|m| m == IN_CONVERSATION)
     }
 }
 
 /// One row of the conversation listing (`paginated_world` field 4, spec §6.1). LF V12 saw fields
 /// 1-4, 6, 7, 9-11, 14, 19, 23, 24, 26, 27, 30, 32, 37, 38 and 41, but not 5 or 20, so the
-/// names are also read from field 37 (spec: name details 1 name, 2 DM members, 3 naming users).
+/// names are also read from field 37 (spec: name details 1 name, 2 the people of a DM, 3 the
+/// people a group is named after).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct ListingEntry {
@@ -293,14 +295,14 @@ pub struct ListingEntry {
     pub conversation: ConversationRef,
     /// 2.
     pub revision: Option<Revision>,
-    /// 3: recency, µs.
-    pub sort_time: Option<i64>,
+    /// 3: the time the listing orders it by, µs.
+    pub ordered_at: Option<i64>,
     /// 4.
     pub read: ReadState,
     /// 5, else 37.1: a space's name.
     pub name: Option<String>,
-    /// 6.1, else 37.2.1: a DM's members, the user included.
-    pub dm_members: Vec<UserRef>,
+    /// 6.1, else 37.2.1: everyone a DM is between, the user included.
+    pub direct_with: Vec<UserRef>,
     /// 20.1, else 37.3.1: the people an unnamed group is named after.
     pub naming_users: Vec<UserRef>,
     /// 20.3, else 37.3.3: the server's name for an unnamed group.
@@ -315,18 +317,18 @@ impl ListingEntry {
         let details = s.msg(37);
         // The users of a members or naming message (field 1 of either).
         let users = |m: Option<S>| m.map(|m| m.msgs(1).iter().filter_map(UserRef::read).collect()).unwrap_or_default();
-        let mut dm_members: Vec<UserRef> = users(s.msg(6));
-        if dm_members.is_empty() {
-            dm_members = users(details.as_ref().and_then(|d| d.msg(2)));
+        let mut direct_with: Vec<UserRef> = users(s.msg(6));
+        if direct_with.is_empty() {
+            direct_with = users(details.as_ref().and_then(|d| d.msg(2)));
         }
         let naming = s.msg(20).or_else(|| details.as_ref().and_then(|d| d.msg(3)));
         Some(ListingEntry {
             conversation: ConversationRef::read(&s.msg(1)?)?,
             revision: s.msg(2).as_ref().and_then(Revision::read),
-            sort_time: time(s, 3),
+            ordered_at: time(s, 3),
             read: s.msg(4).as_ref().map(ReadState::read).unwrap_or_default(),
             name: text(s, 5).or_else(|| details.as_ref().and_then(|d| text(d, 1))),
-            dm_members,
+            direct_with,
             naming_users: users(naming.as_ref().and_then(|n| n.msg(1))),
             generated_name: naming.as_ref().and_then(|n| text(n, 3)),
             avatar_url: text(s, 16),
@@ -353,8 +355,8 @@ pub struct Section {
 pub struct World {
     /// 1.
     pub sections: Vec<Section>,
-    /// 3: the user revision.
-    pub user_revision: Option<Revision>,
+    /// 3: the account revision.
+    pub account_rev: Option<Revision>,
     /// 4: every conversation of this page, flat.
     pub entries: Vec<ListingEntry>,
 }
@@ -391,7 +393,7 @@ impl World {
             .collect();
         Some(World {
             sections,
-            user_revision: view.msg(3).as_ref().and_then(Revision::read),
+            account_rev: view.msg(3).as_ref().and_then(Revision::read),
             entries: view.msgs(4).iter().filter_map(ListingEntry::read).collect(),
         })
     }
@@ -471,7 +473,7 @@ pub struct Message {
     /// 11.
     pub annotations: Vec<Annotation>,
     /// 13, µs.
-    pub sort_time: Option<i64>,
+    pub ordered_at: Option<i64>,
     /// 14: the id the sender chose. For our own sends it equals the id (LF V16), so an echo is
     /// matched on either.
     pub client_id: Option<String>,
@@ -497,7 +499,7 @@ impl Message {
             deleted_at: time(s, 8),
             text: s.str(10).map(Cow::into_owned).unwrap_or_default(),
             annotations: s.msgs(11).iter().take(MAX_ANNOTATIONS).map(Annotation::read).collect(),
-            sort_time: time(s, 13),
+            ordered_at: time(s, 13),
             client_id: text(s, 14),
             edited: time(s, 17),
             system: s.int(28) == Some(2),
@@ -512,7 +514,7 @@ pub struct Thread {
     /// 1. When absent, the first message's thread.
     pub thread: ThreadRef,
     /// 2, µs.
-    pub sort_time: Option<i64>,
+    pub ordered_at: Option<i64>,
     /// 7: the head first.
     pub messages: Vec<Message>,
     /// 12.
@@ -526,7 +528,7 @@ impl Thread {
     pub fn read<'a>(s: &impl Source<'a>) -> Option<Thread> {
         let messages: Vec<Message> = s.msgs(7).iter().filter_map(Message::read).collect();
         let thread = s.msg(1).as_ref().and_then(ThreadRef::read).or_else(|| Some(messages.first()?.id.thread.clone()))?;
-        Some(Thread { thread, sort_time: time(s, 2), messages, system: s.flag(12), created: time(s, 15) })
+        Some(Thread { thread, ordered_at: time(s, 2), messages, system: s.flag(12), created: time(s, 15) })
     }
 }
 
@@ -612,7 +614,7 @@ impl Topics {
 }
 
 /// A `create_topic` reply (tag `dfe.t.ct`, LF V16): the new thread, whose id is the message id,
-/// and the conversation's write revision.
+/// and the conversation's revision after the send (both stamps).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct Created {
@@ -641,7 +643,7 @@ impl Created {
 pub struct ReadMarked {
     /// 1.
     pub read: Option<ReadState>,
-    /// 2: the user's write revision.
+    /// 2: the account's revision after the mark.
     pub revision: Option<Revision>,
 }
 
@@ -693,24 +695,24 @@ fn capabilities() -> Value {
     levels.into_value()
 }
 
-/// Whether a call reads or writes. The browser sends a trace id of 0 on reads and a random
-/// 19-20 digit one on writes (LF V3), and so do we.
+/// Header field 1. The browser sends 0 on calls that only fetch, and a random 19-20 digit
+/// number on calls that change something (LF V3), and so do we.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Trace {
-    Read,
-    /// The id, chosen by the caller so a test can fix it.
-    Write(u64),
+enum Stamp {
+    Zero,
+    /// The number, chosen by the caller so a test can fix it.
+    Random(u64),
 }
 
-/// The request header `[trace, 3, 1, locale, capabilities]` (LF V3). Field 3 is 1, not the
+/// The common header `[stamp, 3, 1, locale, capabilities]` (LF V3). Field 3 is 1, not the
 /// spec's build number. `locale` is the account's (`session::Account::locale`), the same as the
 /// `Accept-Language` the transport sends.
-fn header(locale: &str, trace: Trace) -> impl FnOnce(&mut Body) + '_ {
+fn header(locale: &str, stamp: Stamp) -> impl FnOnce(&mut Body) + '_ {
     move |h| {
-        match trace {
-            Trace::Read => h.int(1, 0),
+        match stamp {
+            Stamp::Zero => h.int(1, 0),
             // 20 digits is above i64, so the id is written as text, not through `long`.
-            Trace::Write(id) => h.raw(1, Value::String(id.to_string())),
+            Stamp::Random(id) => h.raw(1, Value::String(id.to_string())),
         }
         h.int(2, CLIENT_WEB);
         h.int(3, 1);
@@ -723,7 +725,7 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     if getrandom::fill(&mut bytes).is_err() {
         // No randomness on this computer: the clock still gives ids that differ per call, which
-        // is all a trace id or a message id needs from us.
+        // is all a call stamp or a message id needs from us.
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = (nanos >> (8 * (i % 16))) as u8 ^ i as u8;
@@ -732,8 +734,8 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// A random trace id of 19 or 20 digits, as the browser's are (LF V3).
-fn trace_id() -> u64 {
+/// A random call stamp of 19 or 20 digits, as the browser's are (LF V3).
+fn random_stamp() -> u64 {
     const LOW: u64 = 1_000_000_000_000_000_000;
     LOW + u64::from_le_bytes(random_bytes()) % (u64::MAX - LOW)
 }
@@ -764,7 +766,7 @@ pub fn new_message_id() -> String {
 /// one the browser was seen to send.
 pub fn paginated_world(locale: &str, renew: bool) -> String {
     let mut body = Body::new();
-    body.msg(1, header(locale, Trace::Read));
+    body.msg(1, header(locale, Stamp::Zero));
     body.list(2, refresh_sections());
     body.list(4, [4, 2, 5, 6, 7, 3].map(Value::from));
     body.int(9, i64::from(renew));
@@ -776,9 +778,9 @@ pub fn paginated_world(locale: &str, renew: bool) -> String {
 pub const CATCH_UP_USER_PAGE: i64 = 2000;
 pub const CATCH_UP_GROUP_PAGE: i64 = 500;
 
-/// `catch_up_user` (live findings 2, V11): the user's events between two user revisions. 1 =
-/// `[from, to]` in µs as numbers (from = the newest user revision held, to = `paginated_world`
-/// field 3), 2 and 3 = 2000, 4 = `[8]` (meaning not known, copied), 100 the header with no trace
+/// `catch_up_user` (live findings 2, V11): the user's events between two account revisions. 1 =
+/// `[from, to]` in µs as numbers (from = the newest account revision held, to = `paginated_world`
+/// field 3), 2 and 3 = 2000, 4 = `[8]` (meaning not known, copied), 100 the header with no stamp
 /// id. It names no conversation.
 pub fn catch_up_user(locale: &str, from: i64, to: i64) -> String {
     let mut body = Body::new();
@@ -789,7 +791,7 @@ pub fn catch_up_user(locale: &str, from: i64, to: i64) -> String {
     body.int(2, CATCH_UP_USER_PAGE);
     body.int(3, CATCH_UP_USER_PAGE);
     body.list(4, [Value::from(8)]);
-    body.msg(100, header(locale, Trace::Read));
+    body.msg(100, header(locale, Stamp::Zero));
     body.finish()
 }
 
@@ -806,7 +808,7 @@ pub fn catch_up_group(locale: &str, conversation: &ConversationRef, from: i64, t
     body.int(3, CATCH_UP_GROUP_PAGE);
     body.int(4, CATCH_UP_GROUP_PAGE);
     body.list(5, [Value::from(1), Value::from(78)]);
-    body.msg(100, header(locale, Trace::Read));
+    body.msg(100, header(locale, Stamp::Zero));
     body.finish()
 }
 
@@ -853,12 +855,12 @@ pub struct TopicsQuery<'a> {
     /// Field 4.5, µs, on the opening call: in every captured call it was the conversation's read
     /// time, listing entry field 4.2 (`ReadState::last_read`). `None` leaves field 4 out.
     pub anchor: Option<i64>,
-    /// Field 9, µs: the newest user revision held (the listing's `World::user_revision`, or a
+    /// Field 9, µs: the newest account revision held (the listing's `World::account_rev`, or a
     /// newer one from the channel).
-    pub user_revision: Option<i64>,
+    pub account_rev: Option<i64>,
     /// Field 10, µs: the conversation's revision (listing entry field 2.1).
     pub conversation_revision: Option<i64>,
-    /// Field 4.1, µs: a scroll-up page of the threads older than this thread sort time. The reply
+    /// Field 4.1, µs: a scroll-up page of the threads older than this thread ordering time. The reply
     /// is then newest first, and `anchor` is not sent.
     pub before: Option<i64>,
 }
@@ -870,7 +872,7 @@ pub const OLDER_PAGE: i64 = 30;
 /// and 32 for a space (30 for an older page), include flags `[3,4]` or `[3,1,4]`, 6 = 1000,
 /// 7 = 20, and 11 = 2 on every call. Fields 1 and 3 are not sent. Times are JSON numbers.
 pub fn list_topics(locale: &str, query: &TopicsQuery) -> String {
-    let dm = query.conversation.is_dm();
+    let dm = !query.conversation.is_space();
     let mut body = Body::new();
     match query.before {
         Some(before) => {
@@ -889,25 +891,25 @@ pub fn list_topics(locale: &str, query: &TopicsQuery) -> String {
     body.int(6, 1000);
     body.int(7, 20);
     body.msg(8, |c| query.conversation.write(c));
-    if let Some(at) = query.user_revision {
+    if let Some(at) = query.account_rev {
         body.msg(9, |r| r.long(1, at));
     }
     if let Some(at) = query.conversation_revision {
         body.msg(10, |r| r.long(1, at));
     }
     body.int(11, 2);
-    body.msg(100, header(locale, Trace::Read));
+    body.msg(100, header(locale, Stamp::Zero));
     body.finish()
 }
 
 /// `create_topic` for a plain text message (LF V16): 2 text, 5 conversation, 6 `[1]` (kept
 /// permanently), 7 our id (`new_message_id`), 8 true, 9 `[1]` (annotations authoritative), and
-/// a header with a trace id. Field 4, the old client id, is not sent: the browser does not.
+/// a header with a call stamp. Field 4, the old client id, is not sent: the browser does not.
 pub fn create_topic(locale: &str, conversation: &ConversationRef, id: &str, text: &str) -> String {
-    create_topic_traced(locale, conversation, id, text, trace_id())
+    create_topic_stamped(locale, conversation, id, text, random_stamp())
 }
 
-fn create_topic_traced(locale: &str, conversation: &ConversationRef, id: &str, text: &str, trace: u64) -> String {
+fn create_topic_stamped(locale: &str, conversation: &ConversationRef, id: &str, text: &str, stamp: u64) -> String {
     let mut body = Body::new();
     body.str(2, text);
     body.msg(5, |c| conversation.write(c));
@@ -915,21 +917,21 @@ fn create_topic_traced(locale: &str, conversation: &ConversationRef, id: &str, t
     body.str(7, id);
     body.bool(8, true);
     body.msg(9, |options| options.bool(1, true));
-    body.msg(100, header(locale, Trace::Write(trace)));
+    body.msg(100, header(locale, Stamp::Random(stamp)));
     body.finish()
 }
 
 /// `mark_group_readstate` (LF V13b): 1 conversation, 2 the time read up to in µs, and a header
-/// with a trace id.
+/// with a call stamp.
 pub fn mark_group_readstate(locale: &str, conversation: &ConversationRef, micros: i64) -> String {
-    mark_group_readstate_traced(locale, conversation, micros, trace_id())
+    mark_group_readstate_stamped(locale, conversation, micros, random_stamp())
 }
 
-fn mark_group_readstate_traced(locale: &str, conversation: &ConversationRef, micros: i64, trace: u64) -> String {
+fn mark_group_readstate_stamped(locale: &str, conversation: &ConversationRef, micros: i64, stamp: u64) -> String {
     let mut body = Body::new();
     body.msg(1, |c| conversation.write(c));
     body.long(2, micros);
-    body.msg(100, header(locale, Trace::Write(trace)));
+    body.msg(100, header(locale, Stamp::Random(stamp)));
     body.finish()
 }
 
@@ -978,7 +980,7 @@ pub struct Event {
     /// Envelope field 5: who acted, or whom it is about.
     pub user: Option<UserRef>,
     /// Envelope field 6.
-    pub user_revision: Option<Revision>,
+    pub account_rev: Option<Revision>,
     /// Envelope field 7.
     pub conversation_revision: Option<Revision>,
     /// The kind number as sent, for kinds `kind` does not name.
@@ -997,7 +999,7 @@ impl Event {
     pub fn split<'a, S: Source<'a>>(envelope: &S) -> Vec<Event> {
         let conversation = envelope.msg(1).as_ref().and_then(ConversationRef::read);
         let user = envelope.msg(5).as_ref().and_then(UserRef::read);
-        let user_revision = envelope.msg(6).as_ref().and_then(Revision::read);
+        let account_rev = envelope.msg(6).as_ref().and_then(Revision::read);
         let conversation_revision = envelope.msg(7).as_ref().and_then(Revision::read);
         let first = envelope.msg(4).map(|p| (envelope.int(3).or_else(|| p.int(12)), p));
         let rest = envelope.msgs(8).into_iter().map(|p| (p.int(12), p));
@@ -1011,7 +1013,7 @@ impl Event {
                 Event {
                     conversation: conversation.clone().or_else(|| kind.conversation().cloned()),
                     user: user.clone(),
-                    user_revision,
+                    account_rev,
                     conversation_revision,
                     code,
                     kind,
@@ -1211,7 +1213,7 @@ mod tests {
         assert_eq!(m.id.thread.conversation, space());
         assert_eq!(m.author, Some(UserRef { id: ADA.to_owned(), bot: false }));
         assert_eq!(m.author_name.as_deref(), Some("Ada Example"));
-        assert_eq!((m.created, m.updated, m.sort_time), (Some(T0), Some(T0 + 5), Some(T0 + 1)));
+        assert_eq!((m.created, m.updated, m.ordered_at), (Some(T0), Some(T0 + 5), Some(T0 + 1)));
         assert_eq!(m.text, "hey **bold** link");
         assert_eq!(m.client_id.as_deref(), Some("AAAAfake0aa"));
         assert!(!m.system);
@@ -1240,7 +1242,7 @@ mod tests {
         let d = view(r#"[null,null,["BBBBfake02"]]"#);
         let dm = ConversationRef::read(&ArrayView(&d)).unwrap();
         assert_eq!(dm, ConversationRef::Dm(DM.to_owned()));
-        assert!(dm.is_dm());
+        assert!(!dm.is_space());
         assert_eq!(dm.id(), DM);
         for c in [space(), dm] {
             let mut b = Body::new();
@@ -1259,13 +1261,13 @@ mod tests {
     }
 
     fn assert_header(header: &Value, write: bool) {
-        let trace = arrays::field(header, 1).unwrap();
+        let stamp = arrays::field(header, 1).unwrap();
         if write {
-            let digits = trace.as_str().unwrap();
+            let digits = stamp.as_str().unwrap();
             assert!((19..=20).contains(&digits.len()), "{digits}");
             assert!(digits.bytes().all(|b| b.is_ascii_digit()), "{digits}");
         } else {
-            assert_eq!(trace, &json!(0));
+            assert_eq!(stamp, &json!(0));
         }
         assert_eq!(arrays::field(header, 2), Some(&json!(3)));
         assert_eq!(arrays::field(header, 3), Some(&json!(1)));
@@ -1281,7 +1283,7 @@ mod tests {
     #[test]
     fn list_topics_is_written_as_the_browser_writes_it() {
         let c = space();
-        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2), before: None };
+        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), account_rev: Some(T0 - 1), conversation_revision: Some(T0 - 2), before: None };
         let body = fields(&list_topics("en", &query));
         let f = |n| arrays::field(&body, n).cloned();
         assert_eq!(f(1), None);
@@ -1298,7 +1300,7 @@ mod tests {
         assert_header(&f(100).unwrap(), false);
 
         let d = ConversationRef::Dm(DM.to_owned());
-        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None, before: None };
+        let query = TopicsQuery { conversation: &d, anchor: None, account_rev: None, conversation_revision: None, before: None };
         let body = fields(&list_topics("en", &query));
         assert_eq!(arrays::field(&body, 2), Some(&json!(40)));
         assert_eq!(arrays::field(&body, 4), None);
@@ -1307,7 +1309,7 @@ mod tests {
         assert_eq!(arrays::field(&body, 9), None);
         assert_eq!(arrays::field(&body, 11), Some(&json!(2)));
 
-        // A scroll-up page: 30 threads older than a sort time at 4.1, no 4.5 (live findings 3, C5).
+        // A scroll-up page: 30 threads older than a ordering time at 4.1, no 4.5 (live findings 3, C5).
         let query = TopicsQuery { before: Some(T0 - 5), anchor: Some(T0 - 9), ..query };
         let body = fields(&list_topics("en", &query));
         assert_eq!(arrays::field(&body, 2), Some(&json!(30)));
@@ -1363,9 +1365,9 @@ mod tests {
     }
 
     #[test]
-    fn trace_and_message_ids_have_the_captured_shapes() {
+    fn stamps_and_message_ids_have_the_captured_shapes() {
         for _ in 0..200 {
-            let t = trace_id().to_string();
+            let t = random_stamp().to_string();
             assert!((19..=20).contains(&t.len()), "{t}");
             let id = new_message_id();
             assert_eq!(id.len(), 11);
@@ -1374,7 +1376,7 @@ mod tests {
         assert_ne!(new_message_id(), new_message_id());
     }
 
-    /// A listing in the shape of LF V12: tagged sections with no items, the user revision at 3,
+    /// A listing in the shape of LF V12: tagged sections with no items, the account revision at 3,
     /// every conversation at 4. Read state fields per spec §6.2.
     fn world_json() -> Value {
         let read = |unread: i64, hidden: Option<&str>, membership: i64| {
@@ -1391,7 +1393,7 @@ mod tests {
                 [[null, null, [DM]], null, (T0 - 9).to_string(), read(0, None, 2),
                  null, [[[ME], [ADA]]]],
                 [[["CCCCfake03"]], null, null, read(0, Some("1762700000000000"), 2), "Hidden Room"],
-                [[["DDDDfake04"]], null, null, read(0, None, 1), "Invited Room"],
+                [[["DDDDfake04"]], null, null, read(0, None, 1), "Elsewhere Room"],
                 [null, null, null, read(0, None, 2), "No ref"]
             ]
         ])
@@ -1406,7 +1408,7 @@ mod tests {
         assert_eq!(from_reply, from_inline);
 
         let w = from_reply;
-        assert_eq!(w.user_revision, Some(Revision { at: T0 - 3, previous: None }));
+        assert_eq!(w.account_rev, Some(Revision { at: T0 - 3, previous: None }));
         assert_eq!(w.sections.len(), 2);
         assert_eq!(w.sections[0].filter, Some(json!([1, 1, 2])));
         assert_eq!(w.sections[0].page_token.as_deref(), Some("tokenfake01"));
@@ -1417,17 +1419,17 @@ mod tests {
         assert_eq!(room.conversation, space());
         assert_eq!(room.name.as_deref(), Some("Fernhill Collective"));
         assert_eq!(room.revision, Some(Revision { at: T0 - 4, previous: None }));
-        assert_eq!(room.sort_time, Some(T0));
+        assert_eq!(room.ordered_at, Some(T0));
         assert_eq!(room.read.unread, 2);
         assert_eq!(room.read.last_read, Some(T0 - 50));
         assert!(room.read.starred);
         assert!(room.read.shown());
         let dm = &w.entries[1];
         assert_eq!(dm.conversation, ConversationRef::Dm(DM.to_owned()));
-        assert_eq!(dm.dm_members.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), [ME, ADA]);
+        assert_eq!(dm.direct_with.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), [ME, ADA]);
         assert_eq!(dm.name, None);
         assert!(!w.entries[2].read.shown(), "hidden");
-        assert!(!w.entries[3].read.shown(), "invited, not joined");
+        assert!(!w.entries[3].read.shown(), "16 is a value other than 2");
     }
 
     #[test]
@@ -1466,11 +1468,11 @@ mod tests {
         assert_eq!(topics.threads[1].thread.id, "AAAAfake0a2");
         assert_eq!(topics.threads[0].thread.conversation, space());
         assert_eq!(topics.threads[0].created, Some(T0 - 20));
-        assert_eq!(topics.threads[0].sort_time, Some(T0 - 20));
+        assert_eq!(topics.threads[0].ordered_at, Some(T0 - 20));
     }
 
     #[test]
-    fn create_topic_answers_with_the_stored_message_and_a_write_revision() {
+    fn create_topic_answers_with_the_stored_message_and_both_revision_stamps() {
         let id = "AAAAfake0b1";
         let reply = json!([["dfe.t.ct",
             [[null, id, [[SPACE]]], T0.to_string(), null, null, null, null, [message_json(id, "Hi")], null, null, null, null, null, [1], null, T0.to_string()],
@@ -1556,7 +1558,7 @@ mod tests {
         for e in &events {
             assert_eq!(e.conversation, Some(space()));
             assert_eq!(e.user.as_ref().map(|u| u.id.as_str()), Some(ADA));
-            assert_eq!(e.user_revision, Some(Revision { at: T0 - 1, previous: None }));
+            assert_eq!(e.account_rev, Some(Revision { at: T0 - 1, previous: None }));
             assert_eq!(e.conversation_revision, Some(Revision { at: T0, previous: Some(T0 - 2) }));
         }
         let EventKind::Posted(m) = &events[0].kind else { panic!("{:?}", events[0].kind) };
@@ -1678,10 +1680,10 @@ mod tests {
     #[test]
     fn the_request_header_is_the_captured_one_to_the_byte() {
         let mut body = Body::new();
-        body.msg(1, header("en", Trace::Read));
+        body.msg(1, header("en", Stamp::Zero));
         assert_eq!(body.finish(), format!("[[0,3,1,\"en\",{CAPS}]]"));
         let mut body = Body::new();
-        body.msg(1, header("en-GB", Trace::Write(1_000_000_000_000_000_001)));
+        body.msg(1, header("en-GB", Stamp::Random(1_000_000_000_000_000_001)));
         assert_eq!(body.finish(), format!("[[\"1000000000000000001\",3,1,\"en-GB\",{CAPS}]]"));
     }
 
@@ -1689,7 +1691,7 @@ mod tests {
     fn list_topics_is_the_captured_body_to_the_byte() {
         // Fields 2, 4.5, 5-10 in place, 11-99 empty, the header at 100 (LF V13a, V3).
         let c = space();
-        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2), before: None };
+        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), account_rev: Some(T0 - 1), conversation_revision: Some(T0 - 2), before: None };
         let expected = format!(
             "[null,32,null,[null,null,null,null,[1762799999999991]],[3,1,4],1000,20,[[\"AAAAfake01\"]],\
              [1762799999999999],[1762799999999998],2,{}[0,3,1,\"en\",{CAPS}]]",
@@ -1698,7 +1700,7 @@ mod tests {
         assert_eq!(list_topics("en", &query), expected);
 
         let d = ConversationRef::Dm(DM.to_owned());
-        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None, before: None };
+        let query = TopicsQuery { conversation: &d, anchor: None, account_rev: None, conversation_revision: None, before: None };
         let expected =
             format!("[null,40,null,null,[3,4],1000,20,[null,null,[\"BBBBfake02\"]],null,null,2,{}[0,3,1,\"en\",{CAPS}]]", nulls(88));
         assert_eq!(list_topics("en", &query), expected);
@@ -1706,8 +1708,8 @@ mod tests {
 
     #[test]
     fn create_topic_is_the_captured_body_to_the_byte() {
-        // 2 text, 5 space, 6 [1], 7 our id, 8 1, 9 [1], no 4, the header with a trace id (LF V16).
-        let text = create_topic_traced("en", &space(), "AAAAfake0z1", "Hello from Fernhill Collective", 1_000_000_000_000_000_001);
+        // 2 text, 5 space, 6 [1], 7 our id, 8 1, 9 [1], no 4, the header with a call stamp (LF V16).
+        let text = create_topic_stamped("en", &space(), "AAAAfake0z1", "Hello from Fernhill Collective", 1_000_000_000_000_000_001);
         let expected = format!(
             "[null,\"Hello from Fernhill Collective\",null,null,[[\"AAAAfake01\"]],[1],\"AAAAfake0z1\",1,[1],\
              {}[\"1000000000000000001\",3,1,\"en\",{CAPS}]]",
@@ -1716,7 +1718,7 @@ mod tests {
         assert_eq!(text, expected);
         // Text is escaped as JSON does it: quotes, backslashes and control characters, not the
         // rest of Unicode.
-        let text = create_topic_traced("en", &space(), "AAAAfake0z2", "Ada said \"hi\"\n\\ é 👋\u{1}", 1);
+        let text = create_topic_stamped("en", &space(), "AAAAfake0z2", "Ada said \"hi\"\n\\ é 👋\u{1}", 1);
         assert!(text.starts_with("[null,\"Ada said \\\"hi\\\"\\n\\\\ é 👋\\u0001\",null,null,"), "{text}");
     }
 
@@ -1724,7 +1726,7 @@ mod tests {
     fn mark_group_readstate_is_the_captured_body_to_the_byte() {
         // 1 conversation, 2 the time as a JSON number (live findings 3, A2), the header at 100.
         let dm = ConversationRef::Dm(DM.to_owned());
-        let text = mark_group_readstate_traced("en", &dm, T0, 12_345_678_901_234_567_890);
+        let text = mark_group_readstate_stamped("en", &dm, T0, 12_345_678_901_234_567_890);
         let expected = format!(
             "[[null,null,[\"BBBBfake02\"]],1762800000000000,{}[\"12345678901234567890\",3,1,\"en\",{CAPS}]]",
             nulls(97)
@@ -1764,13 +1766,13 @@ mod tests {
     }
 
     #[test]
-    fn the_public_writers_send_a_fresh_trace_id_on_each_write() {
+    fn the_public_writers_send_a_fresh_stamp_on_each_write() {
         let one = fields(&create_topic("en", &space(), "AAAAfake0z3", "x"));
         let two = fields(&create_topic("en", &space(), "AAAAfake0z3", "x"));
-        let trace = |b: &Value| arrays::field(arrays::field(b, 100).unwrap(), 1).cloned();
-        assert_ne!(trace(&one), trace(&two));
+        let stamp = |b: &Value| arrays::field(arrays::field(b, 100).unwrap(), 1).cloned();
+        assert_ne!(stamp(&one), stamp(&two));
         let marked = fields(&mark_group_readstate("en", &space(), T0));
-        assert!(trace(&marked).unwrap().as_str().is_some_and(|t| (19..=20).contains(&t.len())));
+        assert!(stamp(&marked).unwrap().as_str().is_some_and(|t| (19..=20).contains(&t.len())));
     }
 
     #[test]

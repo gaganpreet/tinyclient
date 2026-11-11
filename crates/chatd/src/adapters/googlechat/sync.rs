@@ -10,7 +10,8 @@
 //! spaces and one `GroupKind::Directs` group for DMs and group conversations, as a Slack
 //! workspace keeps its DMs (docs/architecture.md, "Trees"). Each group is newest first, as the
 //! web client lists them. Left out, as the web client leaves them out: hidden (read state
-//! field 9 set), blocked (15) and anything we have not joined (16 set and not 2) (spec §6.2).
+//! field 9 set), blocked (15), and a row whose field 16 is set to anything but 2 (2 is the value
+//! for a conversation the user is in; other values: not seen in our captures).
 //!
 //! Field numbers are the spec's (§6.1 to §6.3), read here straight off the positional array so
 //! the listing is decoded once and the parsed value dropped at once (bounded memory).
@@ -49,8 +50,8 @@ pub struct Listed {
     pub partners: Vec<Partner>,
     /// Per stored conversation id, what `list_topics` sends back (live findings 3, C1-C2).
     pub cursors: Vec<(String, Cursor)>,
-    /// The user revision (field 3): `list_topics` field 9.
-    pub user_revision: Option<i64>,
+    /// The account revision (field 3): `list_topics` field 9.
+    pub account_rev: Option<i64>,
     /// Conversations with unread messages, newest first: what connect may warm.
     pub unread: Vec<String>,
 }
@@ -157,7 +158,7 @@ fn refused(fault: Fault) -> CallError {
 #[derive(Debug, Default)]
 struct World {
     entries: Vec<Entry>,
-    /// The user revision (field 3), kept for catch-up once V11 shows it.
+    /// The account revision (field 3), kept for catch-up once V11 shows it.
     revision: Option<i64>,
 }
 
@@ -197,10 +198,10 @@ impl Entry {
         let state = |f| read.and_then(|read| arrays::field(read, f));
         let hidden = num(state(9)).is_some_and(|at| at != 0);
         let blocked = yes(state(15));
-        // 2 is joined; absent (0, unknown) is taken as joined, since a field at its default
-        // is not written.
-        let joined = num(state(16)).is_none_or(|membership| membership == 0 || membership == 2);
-        if hidden || blocked || !joined {
+        // 2: the user is in it. Absent (or 0) is taken the same way, since a field at its default
+        // is not written. Other values: not seen in our captures, so left out.
+        let inside = num(state(16)).is_none_or(|membership| membership == 0 || membership == 2);
+        if hidden || blocked || !inside {
             return None;
         }
         let details = arrays::field(item, 37);
@@ -235,8 +236,8 @@ impl Entry {
         })
     }
 
-    /// A DM with one other person is direct; with more, or a space with no name of its own, it
-    /// is a group conversation under the Directs group; a named space is a channel.
+    /// A DM with one other person is `Direct`. A DM with more, or a space with no name of its own
+    /// but people to name it after, files as `Group` beside the DMs. A named space is a `Channel`.
     fn kind(&self) -> ConversationKind {
         match &self.conversation {
             ConversationRef::Dm(_) if self.others.len() > 1 => ConversationKind::Group,
@@ -314,13 +315,13 @@ fn publish(ctx: &Context, world: &World) -> rusqlite::Result<Listed> {
         ctx.counts(&id, entry.unread, 0, read.as_deref(), entry.sort_us.max(0) / 1_000_000)?;
     }
     if let Some(revision) = world.revision {
-        ctx.set_note("user_rev", &revision.to_string());
+        ctx.set_note("account_rev", &revision.to_string());
     }
     let cursors = listed.iter().map(|(entry, _)| (ids::conversation_id(&entry.conversation), entry.cursor)).collect();
     let mut unread: Vec<&Entry> = listed.iter().map(|(entry, _)| *entry).filter(|entry| entry.unread > 0).collect();
     unread.sort_by_key(|entry| std::cmp::Reverse(entry.sort_us));
     let unread = unread.iter().map(|entry| ids::conversation_id(&entry.conversation)).collect();
-    Ok(Listed { partners, cursors, user_revision: world.revision, unread })
+    Ok(Listed { partners, cursors, account_rev: world.revision, unread })
 }
 
 /// A reply may come as the message or wrapped in one more array (`[["dfe.w.pw", …]]`, V4).
@@ -448,29 +449,29 @@ mod tests {
         Value::Array(page).to_string()
     }
 
-    fn joined(unread: i64) -> Value {
+    fn inside(unread: i64) -> Value {
         read(&[(2, json!((NOW - HOUR).to_string())), (4, json!(unread)), (16, json!(2))])
     }
 
     fn the_world() -> String {
         world(vec![
             // A named space, older.
-            entry(space("AAAAfake02"), NOW - 5 * HOUR, joined(3), &[(37, msg(&[(1, json!("Fernhill Collective"))]))]),
+            entry(space("AAAAfake02"), NOW - 5 * HOUR, inside(3), &[(37, msg(&[(1, json!("Fernhill Collective"))]))]),
             // A newer named space, its name at field 5, pinned.
             entry(space("AAAAfake03"), NOW - HOUR, read(&[(4, json!("0")), (5, json!(1))]), &[(5, json!("Orchard Notes"))]),
             // A DM with Ada; no name in the listing.
-            entry(dm("AAAAfake01"), NOW - 2 * HOUR, joined(1), &[(6, members(&[(ME, 0), (ADA, 0)]))]),
+            entry(dm("AAAAfake01"), NOW - 2 * HOUR, inside(1), &[(6, members(&[(ME, 0), (ADA, 0)]))]),
             // A group DM, named by the server's computed name.
-            entry(dm("AAAAfake04"), NOW, joined(0), &[(6, members(&[(ME, 0), (BEA, 0), (CAL, 0)])), (20, msg(&[(3, json!("Bea, Cal"))]))]),
+            entry(dm("AAAAfake04"), NOW, inside(0), &[(6, members(&[(ME, 0), (BEA, 0), (CAL, 0)])), (20, msg(&[(3, json!("Bea, Cal"))]))]),
             // A DM with a bot, members only under field 37.
-            entry(dm("AAAAfake05"), NOW - 3 * HOUR, joined(0), &[(37, msg(&[(2, members(&[(BOT, 1), (ME, 0)]))]))]),
-            // Left out: hidden, blocked, invited, not a member.
+            entry(dm("AAAAfake05"), NOW - 3 * HOUR, inside(0), &[(37, msg(&[(2, members(&[(BOT, 1), (ME, 0)]))]))]),
+            // Left out: hidden, blocked, and two values of field 16 other than 2 (invented).
             entry(dm("AAAAfake06"), NOW, read(&[(9, json!(NOW.to_string()))]), &[(6, members(&[(ME, 0), (BEA, 0)]))]),
             entry(dm("AAAAfake07"), NOW, read(&[(15, json!(true))]), &[(6, members(&[(ME, 0), (CAL, 0)]))]),
-            entry(space("AAAAfake08"), NOW, read(&[(16, json!(1))]), &[(5, json!("Invited Room"))]),
-            entry(space("AAAAfake09"), NOW, read(&[(16, json!(3))]), &[(5, json!("Left Room"))]),
+            entry(space("AAAAfake08"), NOW, read(&[(16, json!(1))]), &[(5, json!("Elsewhere Room"))]),
+            entry(space("AAAAfake09"), NOW, read(&[(16, json!(3))]), &[(5, json!("Gone Room"))]),
             // Not one of ours: an id with a character we never store.
-            entry(space("AAAA/fake"), NOW, joined(0), &[(5, json!("Odd"))]),
+            entry(space("AAAA/fake"), NOW, inside(0), &[(5, json!("Odd"))]),
         ])
     }
 
@@ -531,11 +532,11 @@ mod tests {
         let ada = ctx.known("d.AAAAfake01").unwrap().unwrap();
         assert_eq!(ada.unread, 1);
         assert_eq!(ctx.known("s.AAAAfake03").unwrap().unwrap().unread, 0);
-        assert_eq!(ctx.note("user_rev").as_deref(), Some(NOW.to_string().as_str()));
+        assert_eq!(ctx.note("account_rev").as_deref(), Some(NOW.to_string().as_str()));
     }
 
     #[test]
-    fn hidden_blocked_and_not_joined_conversations_are_left_out() {
+    fn hidden_blocked_and_outside_conversations_are_left_out() {
         let ctx = ctx();
         inline(&ctx, &the_world());
         for id in ["d.AAAAfake06", "d.AAAAfake07", "s.AAAAfake08", "s.AAAAfake09"] {
@@ -564,11 +565,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unnamed_space_with_people_is_a_group_conversation() {
+    fn an_unnamed_space_with_people_files_as_a_group_beside_the_dms() {
         let ctx = ctx();
         let text = world(vec![
-            entry(space("AAAAfake10"), NOW, joined(0), &[(37, msg(&[(3, msg(&[(3, json!("Ada, Bea"))]))]))]),
-            entry(space("AAAAfake11"), NOW - HOUR, joined(0), &[]),
+            entry(space("AAAAfake10"), NOW, inside(0), &[(37, msg(&[(3, msg(&[(3, json!("Ada, Bea"))]))]))]),
+            entry(space("AAAAfake11"), NOW - HOUR, inside(0), &[]),
         ]);
         inline(&ctx, &text);
         let group = ctx.known("s.AAAAfake10").unwrap().unwrap();
@@ -600,7 +601,7 @@ mod tests {
     #[test]
     fn a_broken_list_is_cut_at_the_cap() {
         let ctx = ctx();
-        let many = (0..MOST + 5).map(|n| entry(space(&format!("AAAAfake{n:05}")), NOW - n as i64, joined(0), &[(5, json!("Room"))])).collect();
+        let many = (0..MOST + 5).map(|n| entry(space(&format!("AAAAfake{n:05}")), NOW - n as i64, inside(0), &[(5, json!("Room"))])).collect();
         inline(&ctx, &world(many));
         assert_eq!(tree(&ctx).total as usize, MOST);
     }
@@ -617,7 +618,7 @@ mod tests {
         let value = arrays::parse(&the_world(), arrays::REPLY).unwrap();
         let world = World::read(&value, &ctx.account.account).unwrap();
         let listed = publish(&ctx, &world).unwrap();
-        assert_eq!(listed.user_revision, Some(NOW));
+        assert_eq!(listed.account_rev, Some(NOW));
         let fernhill = listed.cursors.iter().find(|(id, _)| id == "s.AAAAfake02").map(|(_, cursor)| *cursor).unwrap();
         assert_eq!((fernhill.last_read, fernhill.revision), (Some(NOW - HOUR), Some(NOW - 5 * HOUR)));
         assert!(fernhill.newest.is_some());

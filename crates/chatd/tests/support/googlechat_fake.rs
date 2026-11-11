@@ -45,10 +45,10 @@ pub const ORCHARD: &str = "AAAAfake02";
 pub const DM_ADA: &str = "AAAAfakeD1";
 /// A direct message with Bo Example that the user hid (read state field 9 set).
 pub const HIDDEN: &str = "AAAAfakeH1";
-/// A space the user is invited to but has not joined (read state field 16 = 1).
-pub const INVITED: &str = "AAAAfakeN1";
+/// A space the user is not in (read state field 16 = 1, an invented value other than 2).
+pub const OUTSIDE: &str = "AAAAfakeN1";
 /// Every conversation id the listing holds.
-pub const CONVERSATIONS: [&str; 5] = [DM_ADA, ORCHARD, FERNHILL, HIDDEN, INVITED];
+pub const CONVERSATIONS: [&str; 5] = [DM_ADA, ORCHARD, FERNHILL, HIDDEN, OUTSIDE];
 /// The times in the fixtures count from here (2026-11-11 09:00 UTC), in microseconds.
 pub const T0: i64 = 1_794_387_600_000_000;
 
@@ -183,9 +183,9 @@ impl Call {
         field(&self.json(), n).cloned()
     }
 
-    /// The common request header: field 1 on `paginated_world`, `heartbeat` and
+    /// The common common header: field 1 on `paginated_world`, `heartbeat` and
     /// `list_unsent_messages`, field 100 on the rest (live findings V3).
-    pub fn request_header(&self) -> Option<Value> {
+    pub fn common_fields(&self) -> Option<Value> {
         match self.rpc()? {
             "paginated_world" | "heartbeat" | "list_unsent_messages" => self.field(1),
             _ => self.field(100),
@@ -803,7 +803,7 @@ impl Fake {
         }
     }
 
-    /// The listing as the server holds it now: `world.json`, with the user revision (field 3) now,
+    /// The listing as the server holds it now: `world.json`, with the account revision (field 3) now,
     /// each missed message counted and dated in its entry, each missed read shown read, and, when
     /// the call asked to renew (field 9 = 1), a fresh registration at field 10 with the same
     /// handle (live findings 2, V11).
@@ -1187,7 +1187,7 @@ pub fn ds0(created_s: i64) -> Value {
     // The tag is element 0, so field 10 is element 10.
     items.resize(11, Value::Null);
     items[10] = registration;
-    // The user revision is the time the page is made, as a server's is now.
+    // The account revision is the time the page is made, as a server's is now.
     items[3] = json!([now_us().to_string()]);
     let settings: Value = serde_json::from_str(&fixture("settings.json")).unwrap();
     let request = json!([null, [[30]], null, [4, 2, 5, 6, 7, 3, 8], null, null, null, null, 0]);
@@ -1339,7 +1339,7 @@ pub struct WireMessage<'a> {
 
 impl WireMessage<'_> {
     /// Spec §8.5: 1 message ref (1 parent with the thread ref at 4, 2 id), 2 author, 3 created,
-    /// 4 last updated, 10 text, 13 sort time, 14 client id, 28 kind (1 user, 2 system). A head
+    /// 4 last updated, 10 text, 13 ordering time, 14 client id, 28 kind (1 user, 2 system). A head
     /// message's thread id is its own id (V16).
     pub fn proto(&self) -> Proto {
         let thread = Proto::new().string(2, self.id).message(3, proto_conversation(self.conversation));
@@ -1401,7 +1401,7 @@ pub fn payload_read(conversation: &str, micros: i64) -> Vec<u8> {
     Proto::new().message(3, viewed).varint(12, 3).finish()
 }
 
-/// An event envelope (spec §8.2, V22): 1 conversation, 5 user, 6 user revision, 7 conversation
+/// An event envelope (spec §8.2, V22): 1 conversation, 5 user, 6 account revision, 7 conversation
 /// revision, and every payload at 8 (the capture never showed 3 or 4).
 pub fn envelope(conversation: &str, user: &str, payloads: &[Vec<u8>]) -> Vec<u8> {
     let now = now_us();

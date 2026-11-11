@@ -111,8 +111,9 @@ const PREVIEWS_MOST: usize = 5;
 const PREVIEW_GAP: Duration = Duration::from_secs(1);
 /// However many conversations the tree does not hold speak on the stream, at most one listing is
 /// asked for them in this long, and never two for one conversation in a run: one that stays
-/// unknown (hidden, blocked, not joined) is not asked about again, so nothing here can crawl. A
-/// choice the user can revisit; a message in the window is left to the next listing.
+/// unknown (hidden, blocked, or one the user is not in) is not asked about again, so nothing
+/// here can crawl. A choice the user can revisit; a message in the window is left to the next
+/// listing.
 const LISTING_GAP: Duration = Duration::from_secs(60);
 /// The most conversations whose cursors and newest message time are held. The listing itself is
 /// capped at 2000 rows (`sync`); this only bounds what an odd stream could add.
@@ -215,8 +216,8 @@ impl Closed {
 #[derive(Default)]
 struct Held {
     cursors: HashMap<String, Cursor>,
-    /// The newest user revision seen, µs: `list_topics` field 9.
-    user_revision: Option<i64>,
+    /// The newest account revision seen, µs: `list_topics` field 9.
+    account_rev: Option<i64>,
     /// Per conversation, the newest message seen and its time in µs, so a read mark sends the
     /// message's exact time (the store keeps only milliseconds).
     newest: HashMap<String, (String, i64)>,
@@ -303,7 +304,7 @@ impl Live {
         if listed.cursors.len() <= HELD_MOST {
             held.cursors = listed.cursors.into_iter().collect();
         }
-        held.user_revision = held.user_revision.max(listed.user_revision);
+        held.account_rev = held.account_rev.max(listed.account_rev);
     }
 
     /// Asks the command thread for the newest page of up to [`WARM_MOST`] unread conversations,
@@ -466,7 +467,7 @@ impl Live {
         let (user_from, group_from) = {
             let held = self.held();
             let group = open.as_ref().and_then(|id| held.groups.get(id).copied().or_else(|| held.cursors.get(id).and_then(|cursor| cursor.revision)));
-            (held.user_revision, group)
+            (held.account_rev, group)
         };
         let refreshed = match world {
             Some(text) => sync::listing(&self.api, ctx, Some(text)).map(|listed| (listed, None)),
@@ -487,7 +488,7 @@ impl Live {
                 return;
             }
         };
-        let user_to = listed.user_revision;
+        let user_to = listed.account_rev;
         let group_to = open.as_ref().and_then(|id| listed.cursors.iter().find(|(listed, _)| listed == id)).and_then(|(_, cursor)| cursor.newest);
         self.take_listing(listed);
 
@@ -572,8 +573,8 @@ impl Live {
         let ctx = &self.ctx;
         {
             let mut held = self.held();
-            if let Some(revision) = event.user_revision {
-                held.user_revision = held.user_revision.max(Some(revision.at));
+            if let Some(revision) = event.account_rev {
+                held.account_rev = held.account_rev.max(Some(revision.at));
             }
             if let (Some(conversation), Some(revision)) = (&event.conversation, event.conversation_revision) {
                 let id = ids::conversation_id(conversation);
@@ -761,14 +762,14 @@ impl Live {
     /// The newest page of one conversation (`list_topics`, the opening call).
     fn newest_page(&self, conversation_id: &str) -> Result<(), CallError> {
         let conversation = conversation(conversation_id)?;
-        let (cursor, user_revision) = {
+        let (cursor, account_rev) = {
             let held = self.held();
-            (held.cursors.get(conversation_id).copied().unwrap_or_default(), held.user_revision)
+            (held.cursors.get(conversation_id).copied().unwrap_or_default(), held.account_rev)
         };
         let query = schema::TopicsQuery {
             conversation: &conversation,
             anchor: cursor.last_read,
-            user_revision,
+            account_rev,
             conversation_revision: cursor.revision,
             before: None,
         };
@@ -780,14 +781,14 @@ impl Live {
         let conversation = conversation(conversation_id)?;
         let stored = self.ctx.stored_message(conversation_id, before).map_err(stores)?;
         let Some(stored) = stored else { return Ok(()) };
-        let (cursor, user_revision) = {
+        let (cursor, account_rev) = {
             let held = self.held();
-            (held.cursors.get(conversation_id).copied().unwrap_or_default(), held.user_revision)
+            (held.cursors.get(conversation_id).copied().unwrap_or_default(), held.account_rev)
         };
         let query = schema::TopicsQuery {
             conversation: &conversation,
             anchor: None,
-            user_revision,
+            account_rev,
             conversation_revision: cursor.revision,
             before: Some(stored.sent * 1_000_000 + i64::from(stored.sent_subsec_millis) * 1_000),
         };

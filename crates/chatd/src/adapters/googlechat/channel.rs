@@ -500,7 +500,7 @@ impl Channel {
     }
 
     /// The headers for one request. A GET carries no Origin, as a browser's same-origin GET.
-    fn request_headers(&self, get: bool) -> Vec<(&'static str, String)> {
+    fn http_headers(&self, get: bool) -> Vec<(&'static str, String)> {
         let mut headers: Vec<_> = self
             .headers
             .iter()
@@ -620,7 +620,7 @@ impl Channel {
             ("t", attempt.to_string()),
         ]);
         let mut request = self.agent.get(&url);
-        for (name, value) in self.request_headers(true) {
+        for (name, value) in self.http_headers(true) {
             request = request.header(name, &value);
         }
         let mut response = request.call().map_err(|err| dropped("long poll", &err))?;
@@ -662,7 +662,7 @@ impl Channel {
         what: &str,
     ) -> Result<String, CallError> {
         let mut request = self.agent.post(url).header("Content-Type", content_type);
-        for (name, value) in self.request_headers(false) {
+        for (name, value) in self.http_headers(false) {
             request = request.header(name, &value);
         }
         for (name, value) in extra {

@@ -138,7 +138,7 @@ const MENTION: i64 = schema::ANNOTATION_MENTION;
 const FORMAT: i64 = schema::ANNOTATION_FORMAT;
 /// Mention kinds (spec §9.3, mention info field 2).
 const MENTION_USER: i64 = 3;
-const MENTION_ALL: i64 = 4;
+const MENTION_EVERYONE: i64 = 4;
 
 /// Reads a message object (spec §8.5). `None` when it has no message id.
 pub fn read<'a, S: Source<'a>>(msg: &S) -> Option<Parts> {
@@ -245,7 +245,7 @@ fn from_schema_annotation(a: &schema::Annotation) -> Option<Annotation> {
             let mention = a.mention.as_ref()?;
             match mention.kind? {
                 MENTION_USER => Marked::Mention(Some(mention.user.as_ref().map(|user| user.id.clone()).filter(|id| !id.is_empty())?)),
-                MENTION_ALL => Marked::Mention(None),
+                MENTION_EVERYONE => Marked::Mention(None),
                 _ => return None,
             }
         }
@@ -285,8 +285,8 @@ fn annotation<'a, S: Source<'a>>(a: &S) -> Option<Annotation> {
             let info = a.msg(5)?;
             match info.int(2)? {
                 MENTION_USER => Marked::Mention(Some(info.msg(1)?.str(1).filter(|id| !id.is_empty())?.into_owned())),
-                MENTION_ALL => Marked::Mention(None),
-                // Invites and failed adds are membership notices, not mentions.
+                MENTION_EVERYONE => Marked::Mention(None),
+                // Any other kind is not read as a mention.
                 _ => return None,
             }
         }
@@ -458,7 +458,7 @@ mod tests {
     fn mention(start: u32, length: u32, user: Option<&str>) -> Value {
         let info = match user {
             Some(id) => fields(&[(1, json!([id])), (2, json!(MENTION_USER)), (4, json!("Ada Example"))]),
-            None => fields(&[(2, json!(MENTION_ALL))]),
+            None => fields(&[(2, json!(MENTION_EVERYONE))]),
         };
         fields(&[(1, json!(MENTION)), (2, json!(start)), (3, json!(length)), (5, info)])
     }
