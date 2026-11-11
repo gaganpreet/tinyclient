@@ -229,6 +229,17 @@ struct Held {
     groups: HashMap<String, i64>,
 }
 
+/// How far one catch-up call covered its range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaughtUp {
+    /// The reply says it is complete (field 3 = 1).
+    Whole,
+    /// Some of it, or none: the open conversation's newest page covers the rest.
+    Partly,
+    /// A 429, counted and waited out: nothing more is asked in this repair.
+    Limited,
+}
+
 /// The conversations already asked about with a listing refresh, and when the last one went.
 #[derive(Default)]
 struct Unknown {
@@ -387,6 +398,28 @@ impl Live {
                 Ok(Some(events)) => events.into_iter().for_each(|event| self.apply(event)),
                 Ok(None) => {}
                 Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return self.failure(err),
+                // The long poll or a forward POST met a 429: counted with the ladder's, and its
+                // Retry-After waited out before any chooseServer (rule 7).
+                Err(CallError::Limited { retry_after }) => {
+                    tracing::info!("googlechat: the live session was limited for {} s", retry_after.as_secs());
+                    if self.limited() >= 2 {
+                        self.save_cookies();
+                        ctx.link(Link::Offline);
+                        if ctx.pause(retry_after) {
+                            return Failure::Dropped("stopped".to_owned());
+                        }
+                        return Failure::Dropped("Google Chat limited the live session twice".to_owned());
+                    }
+                    ctx.link(Link::Offline);
+                    if ctx.pause(retry_after) {
+                        return Failure::Dropped("stopped".to_owned());
+                    }
+                    let resume = channel.resume_point();
+                    (channel, repaired) = match self.restart(&mut registration, resume) {
+                        Ok(restarted) => restarted,
+                        Err(failure) => return failure,
+                    };
+                }
                 Err(err) => {
                     tracing::info!("googlechat: the live session ended: {}", super::net::redact(&format!("{err:?}")));
                     let resume = channel.resume_point();
@@ -413,10 +446,13 @@ impl Live {
     /// the stream from `resume`; when it cannot (nothing to resume from, or a new registration),
     /// the gap is repaired at once. Answers the session and whether it was repaired.
     ///
-    /// A 429 is waited out in full (its Retry-After) and the session tried once more. No call on
-    /// the way waits out a 429 of its own (`Api::rpc_once`), so every one is counted here. A
-    /// second one is said on the account, its Retry-After is waited out too, and the ladder ends,
-    /// so the next try is `keep_connected`'s own, after its backoff (rule 7).
+    /// Every 429 the socket thread meets between two connects that work is counted together
+    /// ([`Live::limited`]): the live session's own (in `connect`, waited out before the ladder
+    /// starts), the ladder's, and the repair's. No call in the ladder or the repair waits out a
+    /// 429 of its own (`Api::rpc_once`). A first 429 here is waited out in full (its Retry-After)
+    /// and the session tried once more. A second one is said on the account, its Retry-After is
+    /// waited out too, and the ladder ends, so the next try is `keep_connected`'s own, after its
+    /// backoff (rule 7).
     fn restart(&self, registration: &mut Registration, resume: Option<Resume>) -> Result<(Channel, bool), Failure> {
         let ctx = &self.ctx;
         let mut wait = RESTART_FIRST;
@@ -471,7 +507,8 @@ impl Live {
     /// revision held to the listing's, then `catch_up_group` for the conversation on screen from
     /// its newest revision held to its listing entry's. One call each, no further pages, and no
     /// `list_topics` unless a range is unknown or a reply says it is not complete; then the open
-    /// conversation's newest page instead (rules 4 and 5: no crawl).
+    /// conversation's newest page instead (rules 4 and 5: no crawl). A 429 on any of them is
+    /// counted with the ladder's and waited out, and ends the repair with no page asked for.
     fn repair(&self, world: Option<&str>, registration: &mut Registration) {
         let ctx = &self.ctx;
         if self.closed().is_some() {
@@ -501,6 +538,10 @@ impl Live {
                 }
                 listed
             }
+            Err(CallError::Limited { retry_after }) => {
+                self.limited_in_repair("the listing", retry_after);
+                return;
+            }
             Err(err) => {
                 self.close(&err);
                 tracing::info!("googlechat: the listing after a new session failed: {}", super::net::redact(&format!("{err:?}")));
@@ -514,7 +555,13 @@ impl Live {
 
         let mut complete = match (user_from, user_to) {
             (Some(from), Some(to)) if from < to => {
-                !ctx.pause(REPAIR_GAP) && self.catch_up(schema::CATCH_UP_USER, None, schema::catch_up_user(&self.api.locale(), from, to))
+                if ctx.pause(REPAIR_GAP) {
+                    return;
+                }
+                match self.catch_up(schema::CATCH_UP_USER, None, schema::catch_up_user(&self.api.locale(), from, to)) {
+                    CaughtUp::Limited => return,
+                    caught => caught == CaughtUp::Whole,
+                }
             }
             (Some(_), Some(_)) => true,
             _ => false,
@@ -523,8 +570,14 @@ impl Live {
         let conversation = ids::conversation_ref(&open).expect("checked above");
         complete &= match (group_from, group_to) {
             (Some(from), Some(to)) if from < to => {
+                if ctx.pause(REPAIR_GAP) {
+                    return;
+                }
                 let body = schema::catch_up_group(&self.api.locale(), &conversation, from, to);
-                !ctx.pause(REPAIR_GAP) && self.catch_up(schema::CATCH_UP_GROUP, Some(conversation.id()), body)
+                match self.catch_up(schema::CATCH_UP_GROUP, Some(conversation.id()), body) {
+                    CaughtUp::Limited => return,
+                    caught => caught == CaughtUp::Whole,
+                }
             }
             (Some(_), Some(_)) => true,
             _ => false,
@@ -534,23 +587,37 @@ impl Live {
         }
     }
 
-    /// One catch-up call; each event in its reply (field 2, envelopes as positional arrays with
-    /// the binary envelope's field numbers) goes the way a stream event goes. True when the reply
-    /// says it is complete (field 3 = 1).
-    fn catch_up(&self, method: &str, space: Option<&str>, body: String) -> bool {
-        let text = self.api.rpc(method, space, body);
+    /// A 429 in a repair: counted with the connect's and the ladder's, and its Retry-After waited
+    /// out here on the socket thread. The rest of the repair is not asked for, nor the open
+    /// conversation's newest page, which would be one more call inside the Retry-After; the next
+    /// repair, or opening the conversation, brings what was missed.
+    fn limited_in_repair(&self, what: &str, retry_after: Duration) {
+        tracing::info!("googlechat: {what} in a repair was limited for {} s", retry_after.as_secs());
+        self.limited();
+        let _ = self.ctx.pause(retry_after);
+    }
+
+    /// One catch-up call, with no wait of its own after a 429 (`Api::rpc_once`); each event in its
+    /// reply (field 2, envelopes as positional arrays with the binary envelope's field numbers)
+    /// goes the way a stream event goes.
+    fn catch_up(&self, method: &str, space: Option<&str>, body: String) -> CaughtUp {
+        let text = self.api.rpc_once(method, space, body);
         self.save_cookies();
         let reply = match text.and_then(|text| arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))) {
             Ok(reply) => reply,
+            Err(CallError::Limited { retry_after }) => {
+                self.limited_in_repair(method, retry_after);
+                return CaughtUp::Limited;
+            }
             Err(err) => {
                 self.close(&err);
                 tracing::info!("googlechat: {method} failed: {}", super::net::redact(&format!("{err:?}")));
-                return false;
+                return CaughtUp::Partly;
             }
         };
         if arrays::tag(&reply) != Some(schema::TAG_CAUGHT_UP) {
             tracing::info!("googlechat: {method} answered something else");
-            return false;
+            return CaughtUp::Partly;
         }
         let view = ArrayView(&reply);
         for envelope in view.msgs(2).into_iter().take(CATCH_UP_MOST) {
@@ -558,7 +625,7 @@ impl Live {
                 self.apply(event);
             }
         }
-        view.int(3) == Some(1)
+        if view.int(3) == Some(1) { CaughtUp::Whole } else { CaughtUp::Partly }
     }
 
     /// Google wants the user in a browser first. Said on the account, and nothing more is tried

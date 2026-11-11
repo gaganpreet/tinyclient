@@ -95,9 +95,10 @@ pub struct Partner {
 
 /// The listing refresh that starts a repair (live findings 2, V11): `paginated_world` with field
 /// 9 = 1, as the browser sends it after a reconnect. Its reply also holds a fresh registration at
-/// field 10, answered so the channel's next session uses it.
+/// field 10, answered so the channel's next session uses it. A 429 is not waited out here: the
+/// repair counts it with the ladder's (rule 7).
 pub fn renewed_listing(api: &Api, ctx: &Context) -> Result<(Listed, Option<Registration>), CallError> {
-    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
+    let text = api.rpc_once(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
     let value = arrays::reply(&text).map_err(refused)?;
     drop(text);
     let fresh = boot::registration_in(&value);

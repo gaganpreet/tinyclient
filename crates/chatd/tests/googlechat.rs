@@ -1175,6 +1175,69 @@ fn a_reconnect_under_a_steady_429_asks_twice_says_so_and_waits_out_the_second_be
 }
 
 #[test]
+fn a_429_on_the_long_poll_is_waited_out_before_a_new_session_is_chosen() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(1));
+    const RETRY_AFTER: Duration = Duration::from_secs(3);
+    let polls = world.fake.polls().len();
+    world.fake.limit_polls(1, RETRY_AFTER.as_secs() as u32);
+    world.fake.end_poll();
+
+    world.until("a new session", || (world.fake.choose_servers().len() == 2 && world.fake.polling()).then_some(()));
+    let limited = world.fake.polls()[polls].clone();
+    let chosen = world.fake.choose_servers()[1].clone();
+    assert!(chosen.at - limited.at >= RETRY_AFTER, "chooseServer came {:?} after the 429", chosen.at - limited.at);
+    assert_eq!(world.fake.bootstraps().len(), 1, "one 429 needs no new page");
+    let status = world.status().unwrap();
+    assert_eq!(status.link, Link::Connected);
+    assert!(status.required.is_empty(), "one 429 was said on the account: {}", status.required);
+}
+
+#[test]
+fn a_429_in_a_repair_is_counted_and_waited_out_with_no_further_call() {
+    let world = World::start();
+    world.ready();
+    let fernhill = ours(FERNHILL);
+    world.until("Fernhill's page", || Some(world.messages(&fernhill)).filter(|messages| !messages.is_empty()));
+    world.ask(Request::Watch(Watching { conversation: Some(fernhill.clone()), ..Watching::default() }));
+    world.fake.push_message(FERNHILL, "fakeMsg0601", BO, "Before the gap.");
+    world.until("the message before the gap", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0601"));
+    world.settled(Duration::from_secs(2));
+    let pages = world.fake.rpc("list_topics").len();
+    const RETRY_AFTER: Duration = Duration::from_secs(3);
+
+    // The listing that starts the repair is limited: asked once, not waited out and asked again,
+    // and no history page goes inside its Retry-After.
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0602", ADA, "Said in the gap.");
+    world.fake.script("paginated_world", Reply::too_many(RETRY_AFTER.as_secs() as u32));
+    world.fake.lose_session();
+    let listing = world.until("the limited listing", || world.fake.rpc("paginated_world").pop());
+    sleep(RETRY_AFTER + Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("paginated_world").len(), 1, "the limited listing was asked again");
+    assert!(world.fake.rpc("catch_up_user").is_empty() && world.fake.rpc("catch_up_group").is_empty(), "a catch-up went after the 429");
+    assert_eq!(world.fake.rpc("list_topics").len(), pages, "a history page went after the 429");
+    assert_eq!(world.status().unwrap().link, Link::Connected);
+
+    // The next repair: catch_up_user is limited, so neither catch_up_group nor a page follows.
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0603", ADA, "Said in the second gap.");
+    world.fake.script("catch_up_user", Reply::too_many(RETRY_AFTER.as_secs() as u32));
+    world.fake.lose_session();
+    let user = world.until("the limited catch_up_user", || world.fake.rpc("catch_up_user").pop());
+    assert!(user.at > listing.at);
+    sleep(RETRY_AFTER + Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("catch_up_user").len(), 1, "the limited catch-up was asked again");
+    assert!(world.fake.rpc("catch_up_group").is_empty(), "catch_up_group went after the 429");
+    assert_eq!(world.fake.rpc("list_topics").len(), pages, "a history page went after the 429");
+
+    // Delivery still works on the session.
+    world.fake.push_message(FERNHILL, "fakeMsg0604", BO, "After the gaps.");
+    world.until("a message after the repairs", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0604"));
+}
+
+#[test]
 fn a_429_at_connect_is_tried_once_more_then_said_and_the_next_connect_that_works_clears_it() {
     let fake = Fake::start();
     fake.limit_pages(2, 1);

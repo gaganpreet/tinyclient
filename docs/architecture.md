@@ -440,8 +440,10 @@ photographs are files in `demo/photos/`, read when seeding and credited in `demo
 calls a voice server; `TINYCLIENT_DEMO_ANSWER_MS`, `TINYCLIENT_DEMO_SIGN_OUT_MS` and
 `TINYCLIENT_DEMO_UPLOAD_MS` set how long the "network" takes to answer a ring, to sign out and to
 take each quarter of a file. In a scratch directory only, `TINYCLIENT_TEST_KEYCHAIN_MS` makes each
-session read that slow and `TINYCLIENT_TEST_PANIC=<query>` makes a `Find` for it panic while it
-holds the store.
+session read that slow, `TINYCLIENT_TEST_PANIC=<query>` makes a `Find` for it panic while it
+holds the store, and `TINYCLIENT_FRESH_MS` sets how long a fetched history is trusted (60 s
+otherwise), so a test that connects several times within a minute can see whether an adapter
+asks for the same history again.
 
 ## Ownership (polish round)
 

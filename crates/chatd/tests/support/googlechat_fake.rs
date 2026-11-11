@@ -444,6 +444,8 @@ pub struct Fake {
     refuse_choose: Mutex<u32>,
     /// Page loads still to answer with a 429, and the Retry-After each carries.
     limit_pages: Mutex<(u32, u32)>,
+    /// Long polls still to answer with a 429, and the Retry-After each carries.
+    limit_polls: Mutex<(u32, u32)>,
     /// Push our own sends back on the stream, as Google does (V16).
     pub echo: AtomicBool,
     channel: Mutex<Channel>,
@@ -471,6 +473,7 @@ impl Fake {
             set_cookies: Mutex::default(),
             refuse_choose: Mutex::new(0),
             limit_pages: Mutex::new((0, 0)),
+            limit_polls: Mutex::new((0, 0)),
             echo: AtomicBool::new(true),
             channel: Mutex::default(),
             open_polls: AtomicU32::new(0),
@@ -609,6 +612,11 @@ impl Fake {
     /// The next `n` page loads (`GET /`) are answered 429 with this Retry-After.
     pub fn limit_pages(&self, n: u32, retry_after_s: u32) {
         *self.limit_pages.lock().unwrap() = (n, retry_after_s);
+    }
+
+    /// The next `n` long polls (`GET` on the channel) are answered 429 with this Retry-After.
+    pub fn limit_polls(&self, n: u32, retry_after_s: u32) {
+        *self.limit_polls.lock().unwrap() = (n, retry_after_s);
     }
 
     /// The next `n` chooseServer calls are refused.
@@ -1001,6 +1009,15 @@ impl Fake {
     /// The long poll (V7): chunked, one WebChannel frame per HTTP chunk, held open until the
     /// test ends it or the client goes. False when the connection is done.
     fn poll(&self, call: &Call, out: &mut TcpStream) -> bool {
+        {
+            let mut limited = self.limit_polls.lock().unwrap();
+            if limited.0 > 0 {
+                limited.0 -= 1;
+                let retry_after = limited.1;
+                drop(limited);
+                return write_reply(out, &Reply::too_many(retry_after)).is_ok();
+            }
+        }
         let (feed, pushes) = channel();
         let number = {
             let mut channel = self.channel.lock().unwrap();
