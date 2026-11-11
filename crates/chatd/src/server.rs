@@ -1702,7 +1702,7 @@ impl Chat {
             return error(ErrorCode::SignIn, "sign-in is off while TINYCLIENT_DIR is set");
         }
         let session = match web {
-            Some(web) => match login::web::sign_in(&*web, network.word()) {
+            Some(web) => match login::web::sign_in(&*web, &network.slug()) {
                 Ok(session) => session,
                 Err(code) => return sign_in_ended(network, Some(code)),
             },
@@ -1728,7 +1728,7 @@ impl Chat {
         let helper = login_path().and_then(|path| {
             let mut helper = std::process::Command::new(path);
             protocol::log_policy::share_session(&mut helper);
-            protocol::launch::no_console(&mut helper).arg(network.word());
+            protocol::launch::no_console(&mut helper).arg(network.slug());
             if let Some((x, y)) = at {
                 helper.args(["--at", &format!("{x},{y}")]);
             }

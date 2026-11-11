@@ -1730,7 +1730,7 @@ pub(crate) mod tests {
     fn with_saved(session: &str, user_id: &str, run: impl FnOnce(AccountKey)) {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let name = format!("TINYCLIENT_SESSION_{}", Network::Tiny.label().to_uppercase());
+        let name = format!("TINYCLIENT_SESSION_{}", Network::Tiny.slug().to_uppercase());
         // Not the temp root. A file there is one the user picked, and anything under
         // TINYCLIENT_DIR is refused. These tests share a process with that check.
         let scratch = std::env::temp_dir().join(format!("tinyclient-tiny-{}", std::process::id()));

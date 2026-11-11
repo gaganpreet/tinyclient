@@ -134,6 +134,17 @@ impl Network {
             Network::Tiny => "tiny",
         }
     }
+
+    /// The name in file and directory names (`session.<name>`, `media/<name>/`) and, upper case,
+    /// in `TINYCLIENT_SESSION_<NAME>`. Every network but Google Chat keeps the lowercase label it
+    /// always had ("tiny server" included), so nothing stored moves; Google Chat's label holds a
+    /// space, so it uses its word.
+    pub fn slug(self) -> String {
+        match self {
+            Network::GoogleChat => self.word().to_owned(),
+            _ => self.label().to_lowercase(),
+        }
+    }
 }
 
 /// One signed-in identity. `account` is chosen by the adapter and is stable across restarts: a
@@ -2334,6 +2345,17 @@ pub fn media_process_needed(active_calls: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_networks_slug_is_the_lowercase_label_it_always_had_except_google_chat() {
+        let slugs: Vec<String> = Network::ALL.into_iter().map(Network::slug).collect();
+        assert_eq!(slugs, ["telegram", "discord", "slack", "teams", "signal", "messages", "googlechat", "tiny server"]);
+        for network in Network::ALL {
+            if network != Network::GoogleChat {
+                assert_eq!(network.slug(), network.label().to_lowercase(), "{network:?}");
+            }
+        }
+    }
+
     #[test]
     fn members_pending_is_explicit_and_old_complete_responses_still_decode() {
         let mut value = serde_json::json!({"op": "members", "conversation": {

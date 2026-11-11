@@ -108,7 +108,7 @@ fn is_pick(id: &str) -> bool {
 
 /// Where an account's picker previews go: `media/<network>/pick/<account>`.
 fn pick_dir(media: &Path, account: &AccountKey) -> PathBuf {
-    media.join(account.network.label().to_lowercase()).join("pick").join(&account.account)
+    media.join(account.network.slug()).join("pick").join(&account.account)
 }
 
 /// The directory a file of the account lands in.
@@ -121,7 +121,7 @@ fn dir_for(media: &Path, account: &AccountKey, id: &str) -> PathBuf {
 
 /// Where an account's files go under the `media` directory.
 pub fn dir_under(media: &Path, account: &AccountKey) -> PathBuf {
-    media.join(account.network.label().to_lowercase()).join(&account.account)
+    media.join(account.network.slug()).join(&account.account)
 }
 
 fn fnv(text: &str) -> u64 {
@@ -700,7 +700,7 @@ impl Cache {
             Err(err) => tracing::warn!("chatd: media: {err}"),
         }
         for network in Network::ALL {
-            let Ok(accounts) = std::fs::read_dir(self.dir.join(network.label().to_lowercase())) else {
+            let Ok(accounts) = std::fs::read_dir(self.dir.join(network.slug())) else {
                 continue;
             };
             for entry in accounts.flatten() {

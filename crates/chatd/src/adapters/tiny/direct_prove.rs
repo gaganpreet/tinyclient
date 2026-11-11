@@ -107,13 +107,13 @@ pub(super) fn run() -> Result<(), String> {
     for network in Network::ALL {
         std::env::remove_var(format!(
             "TINYCLIENT_SESSION_{}",
-            network.label().to_uppercase()
+            network.slug().to_uppercase()
         ));
     }
     std::env::set_var(
         format!(
             "TINYCLIENT_SESSION_{}",
-            Network::Tiny.label().to_uppercase()
+            Network::Tiny.slug().to_uppercase()
         ),
         json!({"base_url":base,"token":"invented-local-token","user_id":ME,
         "display_name":"Ada","role":"member","plain_http_ok":false})
