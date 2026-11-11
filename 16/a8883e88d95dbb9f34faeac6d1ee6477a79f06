@@ -1,0 +1,28 @@
+crates/chatd/src/adapters/googlechat/arrays.rs
+  s_df8053a480300c::t_f90d29e47d44d6 1-350
+crates/chatd/src/adapters/googlechat/http.rs
+  s_df8053a480300c::t_f90d29e47d44d6 34-36
+crates/chatd/src/adapters/googlechat/wire.rs
+  s_df8053a480300c::t_d4777a551ffd3a 4-6,8
+  s_df8053a480300c::t_f90d29e47d44d6 7
+crates/chatd/src/adapters/googlechat/schema.rs
+  s_df8053a480300c::t_f90d29e47d44d6 2-3
+crates/chatd/src/adapters/googlechat.rs
+  s_df8053a480300c::t_f90d29e47d44d6 23
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "16a8883e88d95dbb9f34faeac6d1ee6477a79f06",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
