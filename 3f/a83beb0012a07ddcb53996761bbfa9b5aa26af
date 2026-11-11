@@ -1,0 +1,103 @@
+crates/chatd/tests/signal.rs
+  s_df8053a480300c::t_e7fa7b699b1f41 68
+crates/chatd/src/adapters/googlechat/media.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-9
+crates/chatd/src/adapters/googlechat/http.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-38
+crates/tinyclient/src/gui/people/list.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 830
+crates/tinyclient/src/gui/conversation/actions.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 120,165
+crates/chatd/src/upload.rs
+  s_df8053a480300c::t_dd77fd5918c0bf 723-724
+crates/chatd/src/adapters/googlechat.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-61
+crates/chatd/src/adapters/googlechat/send.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-12
+crates/tinyclient/src/gui/settings/accounts.rs
+  s_df8053a480300c::t_5d002703527ca8 117-120
+crates/chatd/src/adapters/googlechat/signin.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-15
+crates/chatd/src/adapters/googlechat/convert.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-10
+crates/chatd/src/adapters/googlechat/wire.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-80
+crates/chatd/src/server.rs
+  s_df8053a480300c::t_53541447564d56 1705,1731,1754,2330
+crates/tinyclient/src/gui/people/status.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 62-63
+crates/tinyclient/src/gui/composer/mention.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 58
+crates/chatd/src/adapters/googlechat/schema.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-71
+crates/tinyclient/src/gui/layout.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 58-60,62,586
+crates/chatd/src/adapters/mod.rs
+  s_df8053a480300c::t_53541447564d56 19,1457,1477,1496,1522
+crates/tinyclient/src/gui/profile/facts.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 407-408,655-656,664
+crates/tinyclient/src/gui/sidebar.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 1972
+crates/login/src/main.rs
+  s_df8053a480300c::t_31dde591a8b077 21-22,66,79-83
+  s_df8053a480300c::t_71bd9f05d4b203 84
+crates/tinyclient/src/gui/assets.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 196-197
+crates/chatd/src/adapters/googlechat/pblite.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-15
+crates/tinyclient/src/gui/sidebar/home_view.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 101
+crates/tinyclient/src/gui/app/prefs.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 172
+crates/chatd/src/adapters/googlechat/sync.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-16
+crates/chatd/src/demo.rs
+  s_df8053a480300c::t_594a226c0f5c87 103-105,243-244
+crates/protocol/src/lib.rs
+  s_df8053a480300c::t_e243cea0178101 91-92,98,105,118,122-134
+  s_df8053a480300c::t_b1e1c3a559b86b 135-136
+crates/tinyclient/src/gui/signin.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 987,1294
+crates/tinyclient/src/gui/composer/niceties.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 62
+crates/tinyclient/src/gui/composer.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 196
+crates/tinyclient/src/gui/picker/emoji.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 363
+crates/tinyclient/src/gui/signin/welcome.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 17-18,20,36
+crates/protocol/src/settings.rs
+  s_df8053a480300c::t_254937c1a1aea8 361
+crates/chatd/src/adapters/googlechat/ids.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-21
+crates/chatd/src/adapters/googlechat/people.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-9
+crates/chatd/src/demo/adapter.rs
+  s_df8053a480300c::t_594a226c0f5c87 101-102,336-337,624-626
+crates/chatd/src/blobs/fetch.rs
+  s_df8053a480300c::t_dd77fd5918c0bf 68-69
+crates/chatd/src/adapters/googlechat/channel.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-25
+crates/chatd/src/session.rs
+  s_df8053a480300c::t_8bb55900501029 221-227
+crates/chatd/src/adapters/googlechat/session.rs
+  s_df8053a480300c::t_f50920bd8b2a2d 1-32
+crates/tinyclient/src/gui/sidebar/switcher.rs
+  s_df8053a480300c::t_f1c7cf20d503a1 144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3fa83beb0012a07ddcb53996761bbfa9b5aa26af",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
