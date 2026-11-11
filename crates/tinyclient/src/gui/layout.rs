@@ -54,9 +54,14 @@ pub fn rail_width() -> f32 {
 }
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
-/// Networks in the order the rail and first launch list them. Every list a user sees is built
-/// from this one, so a network that does not work yet stays out of it: Google Chat goes here,
-/// after Messages, when `adapters::googlechat` is joined and `supported` says so.
+/// Networks in the order the rail lists them. The rail, the first-run list, the Add menu, the
+/// phone's sign-in list and the settings pages are built from this one, so a network that does
+/// not work yet stays out of all of them: Google Chat goes here, after Messages, when
+/// `adapters::googlechat` is joined and `supported` says so. Two places use `Network::ALL`
+/// instead: the switcher's narrowing (`slack mara`) and the order of the people search's
+/// per-account results and "Asking …" notes. Neither offers a network: narrowing only filters
+/// the user's own results, and the people search only sorts accounts the user has, so a network
+/// with no account shows in neither.
 pub const NETWORK_ORDER: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
 /// The networks tinyclient signs in to today. The others are shown as coming later.
 pub const AVAILABLE: [Network; 7] = NETWORK_ORDER;

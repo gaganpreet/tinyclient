@@ -120,8 +120,11 @@ impl Network {
         }
     }
 
-    /// The one-word name used on the wire, as a helper argument and in an environment variable.
-    /// A label can hold a space ("Google Chat"), which a shell cannot set in a variable name.
+    /// The network's name as one lowercase word with no space, for places a label cannot go: the
+    /// sign-in helper's argument (`tinyclient-login googlechat`), a name on the wire, and an
+    /// environment variable, since a label can hold a space ("Google Chat") and a shell cannot
+    /// set a variable with one in its name. Google Chat's file, folder and variable names use it
+    /// too, through `slug()`.
     pub fn word(self) -> &'static str {
         match self {
             Network::Telegram => "telegram",
