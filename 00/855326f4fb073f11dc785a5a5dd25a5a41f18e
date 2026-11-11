@@ -1,0 +1,24 @@
+crates/chatd/tests/googlechat.rs
+  s_df8053a480300c::t_3a5109e92d0ff6 1088-1089
+  s_df8053a480300c::t_b5fdddfbaa52e8 1080-1087,1090-1095
+  s_df8053a480300c::t_35433ecf3b5cbe 1079
+crates/chatd/src/adapters/googlechat.rs
+  s_df8053a480300c::t_26f722423c4830 72,153,183-184,276-287,305,865-897
+  s_df8053a480300c::t_ffab000db5c404 898
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "00855326f4fb073f11dc785a5a5dd25a5a41f18e",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
