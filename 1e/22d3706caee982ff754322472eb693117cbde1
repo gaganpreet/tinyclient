@@ -1,0 +1,21 @@
+crates/tinyclient/src/gui/layout.rs
+  s_df8053a480300c::t_0ff895f374cae0 57-64
+crates/protocol/src/lib.rs
+  s_df8053a480300c::t_0ff895f374cae0 123-127
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1e22d3706caee982ff754322472eb693117cbde1",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
