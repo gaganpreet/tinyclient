@@ -1,0 +1,40 @@
+crates/chatd/tests/fixtures/googlechat/README.md
+  s_df8053a480300c::t_0f3fa12edcb857 41-42
+  s_df8053a480300c::t_5c611426306a2a 25,37-40
+crates/chatd/tests/messages.rs
+  s_df8053a480300c::t_b8b472f9058ff6 68
+crates/chatd/tests/googlechat.rs
+  s_df8053a480300c::t_b135acec55e926 21,394-415,963-966,968-972,981-984
+  s_df8053a480300c::t_28a88dc3df3e1f 10-11,65-66,68-71,74,80-83,85-87,89-90,708-709,711,719,761-762,765-766
+  s_df8053a480300c::t_82c1ea0cc7b850 225,228,233
+  s_df8053a480300c::t_264ee539349054 584-585,587-591,990-994
+crates/chatd/tests/discord.rs
+  s_df8053a480300c::t_b8b472f9058ff6 603
+crates/chatd/tests/slack.rs
+  s_df8053a480300c::t_b8b472f9058ff6 699
+crates/chatd/tests/support/googlechat_fake.rs
+  s_df8053a480300c::t_0f3fa12edcb857 530,535-540,798-801,981,985-1003
+  s_df8053a480300c::t_e7e895f75ae8f4 1004
+crates/chatd/tests/fixtures/googlechat/registration.json
+  s_df8053a480300c::t_5c611426306a2a 1
+crates/chatd/tests/telegram.rs
+  s_df8053a480300c::t_b8b472f9058ff6 106
+crates/chatd/tests/teams.rs
+  s_df8053a480300c::t_b8b472f9058ff6 585
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "74fe7f7ad8503cf4a8da2c920fbd1058365ee4c5",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
