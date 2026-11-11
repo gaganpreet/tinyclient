@@ -168,29 +168,44 @@ pub struct Fault {
 /// `[[ "<tag>", f1, … ]]` (V4), so the message is the outer array's one element. A body that is
 /// the message itself, with no outer array, is taken as it is.
 pub fn reply(text: &str) -> Result<Value, Fault> {
-    let unreadable = Fault { status: None, code: None };
+    let message = message(text).ok_or(Fault { status: None, code: None })?;
+    match as_fault(&message) {
+        Some(fault) => Err(fault),
+        None => Ok(message),
+    }
+}
+
+/// The `Fault` when the reply is an `er` reply as [`reply`] reads one, wrapped or not; `None`
+/// for an answer and for a reply that cannot be read. It is the one test for an `er` reply, so
+/// the HTTP layer and the readers never disagree. Only a reply that names `"er"` is parsed.
+pub fn fault(text: &str) -> Option<Fault> {
+    if !text.contains("\"er\"") {
+        return None;
+    }
+    as_fault(&message(text)?)
+}
+
+/// The reply's message, out of its outer array. `None` when the text is not a reply.
+fn message(text: &str) -> Option<Value> {
     // The prefix is what makes the body unusable as a script; a body without it is not a reply
     // from the `/api` endpoints (V4), whatever it parses as.
     if !text.trim_start().starts_with(")]}'") {
-        return Err(unreadable);
+        return None;
     }
-    let outer = parse(text, REPLY).ok_or(unreadable.clone())?;
+    let outer = parse(text, REPLY)?;
     let wrapped = outer.as_array().is_some_and(|items| items.len() == 1 && items[0].is_array());
-    let message = match outer.as_array().and_then(|items| items.first()) {
-        Some(_) if wrapped => {
-            let Value::Array(mut items) = outer else { return Err(unreadable) };
-            items.swap_remove(0)
-        }
-        Some(_) => outer,
-        None => return Err(unreadable),
-    };
-    if tag(&message) == Some("er") {
-        return Err(Fault {
-            status: field(&message, 5).and_then(int),
-            code: field(&message, 9).and_then(int),
-        });
+    match outer {
+        Value::Array(mut items) if wrapped => Some(items.swap_remove(0)),
+        Value::Array(items) if !items.is_empty() => Some(Value::Array(items)),
+        _ => None,
     }
-    Ok(message)
+}
+
+fn as_fault(message: &Value) -> Option<Fault> {
+    (tag(message) == Some("er")).then(|| Fault {
+        status: field(message, 5).and_then(int),
+        code: field(message, 9).and_then(int),
+    })
 }
 
 /// The message's type tag (`dfe.*` or `er`), if it has one.
@@ -528,6 +543,30 @@ mod tests {
         assert_eq!(fault, Fault { status: Some(429), code: None });
         // A tag that only starts like `er` is not an error.
         assert!(reply(")]}'\n[[\"error\",1]]").is_ok());
+    }
+
+    #[test]
+    fn fault_finds_every_er_reply_that_reply_finds_and_no_other() {
+        let limited = Some(Fault { status: Some(429), code: None });
+        let bare = Some(Fault { status: None, code: None });
+        for (text, found) in [
+            // Wrapped, as V4, and the message on its own, which `reply` reads too.
+            (")]}'\n[[\"er\",null,null,null,null,429]]", limited.clone()),
+            (")]}'\n[\"er\",null,null,null,null,429]", limited.clone()),
+            (")]}'\n[[\"er\",,,,,\"429\"]]", limited.clone()),
+            (")]}'\n[[\"er\"]]", bare),
+            (")]}'\n[[\"dfe.hb.hbr\"]]", None),
+            (")]}'\n[[\"error\",1]]", None),
+            (")]}'\n[[\"dfe.t.lt\",[\"er\",1,2,3,429]]]", None),
+            // Not a reply at all: no prefix, or not readable.
+            ("[[\"er\",null,null,null,null,429]]", None),
+            (")]}'\n[[\"er\",1,", None),
+        ] {
+            assert_eq!(fault(text), found, "{text:?}");
+            if let Some(found) = found {
+                assert_eq!(reply(text), Err(found), "{text:?}");
+            }
+        }
     }
 
     #[test]

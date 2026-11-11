@@ -173,29 +173,26 @@ impl Limiter {
         }
     }
 
+    // `tell` runs while the state is still held, so two threads that change `slowed` one after
+    // the other also show and take away the words in that order: the words always match
+    // `slowed`. It must not call back into the `Limiter` (the adapter's only sets the account's
+    // attention line).
     fn limited(&self, retry_after: Duration) {
-        let until = Instant::now() + retry_after;
-        let tell = {
-            let mut state = self.state();
-            state.quiet_until = Some(state.quiet_until.map_or(until, |held| held.max(until)));
-            state.count = state.count.saturating_add(1);
-            let tell = state.count >= 2 && !state.slowed;
-            state.slowed |= tell;
-            tell
-        };
         tracing::info!("googlechat: Google asked for a pause of {} s", retry_after.as_secs());
-        if tell {
+        let until = Instant::now() + retry_after;
+        let mut state = self.state();
+        state.quiet_until = Some(state.quiet_until.map_or(until, |held| held.max(until)));
+        state.count = state.count.saturating_add(1);
+        if state.count >= 2 && !state.slowed {
+            state.slowed = true;
             self.tell(true);
         }
     }
 
     fn answered(&self) {
-        let tell = {
-            let mut state = self.state();
-            state.count = 0;
-            std::mem::take(&mut state.slowed)
-        };
-        if tell {
+        let mut state = self.state();
+        state.count = 0;
+        if std::mem::take(&mut state.slowed) {
             self.tell(false);
         }
     }
@@ -344,20 +341,28 @@ impl Api {
     /// again at 1.
     pub fn bootstrap(&self) -> Result<Boot, CallError> {
         self.shut.check()?;
-        self.limiter.check()?;
         let url = format!("{}/", self.base);
         self.guard(&url)?;
+        self.ready()?;
         let result = self.load_page(&url);
         self.limiter.note(&result);
         result
     }
 
+    /// Waits out [`GAP`], then asks the shut state and the [`Limiter`] just before a request
+    /// leaves, so a 429 the other thread met during the wait holds this request too.
+    fn ready(&self) -> Result<(), CallError> {
+        self.pace();
+        self.shut.check()?;
+        self.limiter.check()
+    }
+
+    /// The page request itself; the caller has waited with [`Api::ready`].
     fn load_page(&self, url: &str) -> Result<Boot, CallError> {
         let (locale, cookies) = {
             let account = self.account();
             (account.locale.clone(), session::cookie_header(&account))
         };
-        self.pace();
         let request = self
             .agent
             .get(url)
@@ -443,11 +448,13 @@ impl Api {
     fn call(&self, method: &str, space: Option<&str>, body: &str) -> Result<String, CallError> {
         self.shut.check()?;
         self.limiter.check()?;
+        self.ready()?;
         let result = self.send(method, space, body);
         self.limiter.note(&result);
         result
     }
 
+    /// The `/api` request itself; the caller has waited with [`Api::ready`].
     fn send(&self, method: &str, space: Option<&str>, body: &str) -> Result<String, CallError> {
         let xsrf = self.xsrf.lock().unwrap().clone();
         if xsrf.is_empty() {
@@ -457,7 +464,6 @@ impl Api {
             let account = self.account();
             (account.locale.clone(), session::cookie_header(&account))
         };
-        self.pace();
         // Counted as the request leaves, after the wait, so `c` follows the order on the wire.
         let c = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         let url = format!("{}/u/0/api/{method}?c={c}", self.base);
@@ -681,31 +687,13 @@ fn fault_error(method: &str, status: u16, retry: &str) -> CallError {
     }
 }
 
-/// If the reply is an `er` reply (`)]}'` then `[["er", …]]`, V4): `Some` of the status it names,
-/// which is `None` when it names none. Only a reply that starts that way is parsed, so an
-/// answer is not read twice.
+/// If the reply is an `er` reply, in either form `arrays::reply` reads (`)]}'` then
+/// `[["er", …]]`, V4, or the message unwrapped, `["er", …]`): `Some` of the status it names,
+/// which is `None` when it names none. `arrays::fault` is the one test, so a reply the readers
+/// would take as a fault is always one here, and its 429 is noted as `Limited`.
 fn fault(text: &str) -> Option<Option<u16>> {
-    let rest = text.trim_start().strip_prefix(")]}'").unwrap_or(text).trim_start();
-    let rest = rest.strip_prefix('[')?.trim_start().strip_prefix('[')?.trim_start();
-    if !rest.starts_with("\"er\"") {
-        return None;
-    }
-    // The status is at field 5 and the code at field 9, as `arrays::reply` reads them (live
-    // findings 3, B2: `[["er",null,null,null,null,403,null,null,null,7]]`).
-    let status = match super::arrays::reply(text) {
-        Err(fault) => fault.status.map(serde_json::Value::from).as_ref().and_then(as_status),
-        Ok(_) => None,
-    };
-    Some(status)
-}
-
-fn as_status(v: &serde_json::Value) -> Option<u16> {
-    let n = match v {
-        serde_json::Value::Number(n) => n.as_u64()?,
-        serde_json::Value::String(s) => s.parse().ok()?,
-        _ => return None,
-    };
-    u16::try_from(n).ok().filter(|n| (100..=599).contains(n))
+    let fault = super::arrays::fault(text)?;
+    Some(fault.status.and_then(|n| u16::try_from(n).ok()).filter(|n| (100..=599).contains(n)))
 }
 
 #[cfg(test)]
@@ -1160,5 +1148,61 @@ mod tests {
         assert_eq!(fault(")]}'\n[[\"er\"]]"), Some(None));
         assert_eq!(fault(")]}'\n[[\"dfe.t.lt\",[\"er\",1,2,3,403]]]"), None);
         assert_eq!(fault("[\"er\"]"), None);
+        // The message on its own, as `arrays::reply` also reads it.
+        assert_eq!(fault(")]}'\n[\"er\",null,null,null,null,429]"), Some(Some(429)));
+    }
+
+    #[test]
+    fn an_unwrapped_er_429_is_noted_as_limited() {
+        let (fake, api) = connected(vec![ok(")]}'\n[\"er\",null,null,null,null,429]"), ok(")]}'\n[[]]")]);
+        assert!(matches!(api.rpc_once("a", None, "[]".into()), Err(CallError::Limited { .. })));
+        assert!(api.quiet().is_some(), "the er 429 started no Retry-After");
+        assert!(matches!(api.rpc_once("b", None, "[]".into()), Err(CallError::Limited { .. })));
+        assert_eq!(fake.seen().len(), 2, "the page and the one call");
+    }
+
+    #[test]
+    fn a_429_met_during_the_gap_holds_the_request_waiting_on_it() {
+        let (fake, api) = connected(vec![ok(")]}'\n[[]]"), ok(")]}'\n[[]]")]);
+        assert!(api.rpc_once("a", None, "[]".into()).is_ok());
+        let api = Arc::new(api);
+        let other = api.clone();
+        // The other thread meets a 429 while this one waits out the gap after "a".
+        let noted = std::thread::spawn(move || {
+            std::thread::sleep(GAP / 3);
+            other.limiter().note::<()>(&Err(CallError::Limited { retry_after: Duration::from_secs(5) }));
+        });
+        assert!(matches!(api.rpc_once("b", None, "[]".into()), Err(CallError::Limited { .. })));
+        noted.join().unwrap();
+        assert_eq!(fake.seen().len(), 2, "the page and \"a\" only");
+        assert!(!api.limiter().slowed(), "the request that was not sent was counted");
+    }
+
+    #[test]
+    fn the_slowed_words_always_match_the_last_change() {
+        let limiter = Arc::new(Limiter::default());
+        let told = Arc::new(Mutex::new(false));
+        let heard = told.clone();
+        limiter.on_slowed(Box::new(move |slowed| {
+            // Widen the window between deciding and telling.
+            std::thread::yield_now();
+            *heard.lock().unwrap() = slowed;
+        }));
+        let threads: Vec<_> = (0..4)
+            .map(|n| {
+                let limiter = limiter.clone();
+                std::thread::spawn(move || {
+                    for i in 0..2000 {
+                        if (i + n) % 3 == 0 {
+                            limiter.note::<()>(&Ok(()));
+                        } else {
+                            limiter.note::<()>(&Err(CallError::Limited { retry_after: Duration::ZERO }));
+                        }
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        assert_eq!(*told.lock().unwrap(), limiter.state().slowed);
     }
 }

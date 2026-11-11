@@ -514,7 +514,20 @@ impl Channel {
         for (name, value) in &self.headers {
             request = request.header(*name, value);
         }
-        let _ = request.send("");
+        // Its answer is not needed, but a 429 on it starts the account's Retry-After as any other.
+        let result = match request.send("") {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                if (200..300).contains(&status) {
+                    Ok(())
+                } else {
+                    let body = response.body_mut().with_config().limit(REPLY_MAX).read_to_string().unwrap_or_default();
+                    Err(classify(status, &response, &body, "terminate"))
+                }
+            }
+            Err(err) => Err(dropped("terminate", &err)),
+        };
+        self.note(&result);
         self.sid.clear();
     }
 
@@ -1758,6 +1771,30 @@ mod tests {
         let limited = Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, None, Some(limiter.clone()));
         assert!(matches!(limited, Err(CallError::Limited { retry_after }) if retry_after == Duration::from_secs(9)));
         assert!(limiter.quiet().is_some_and(|left| left > Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn a_429_on_the_terminate_post_starts_the_retry_after() {
+        let (base, seen) = fake(Box::new(|seen, stream| {
+            if seen.path.ends_with("/v1/chooseServer") {
+                reply(stream, 200, r#"["gsessfake01",1,null,"1700000000000000","1700000000000000"]"#);
+            } else if seen.method == "POST" && seen.query.get("TYPE").is_some_and(|t| t == "terminate") {
+                let _ = write!(stream, "HTTP/1.1 429 X\r\nRetry-After: 11\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if seen.method == "POST" {
+                reply(stream, 200, &frame(INIT));
+            } else {
+                stream_head(stream);
+                let mut byte = [0u8];
+                let _ = stream.read(&mut byte);
+            }
+        }));
+        let limiter = Arc::new(Limiter::default());
+        let mut channel =
+            Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, None, Some(limiter.clone())).unwrap();
+        assert!(limiter.quiet().is_none());
+        channel.terminate();
+        assert!(all(&seen).iter().any(|call| call.query.get("TYPE").is_some_and(|t| t == "terminate")));
+        assert!(limiter.quiet().is_some_and(|left| left > Duration::from_secs(10)), "{limiter:?}");
     }
 
     #[test]

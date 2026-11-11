@@ -413,6 +413,9 @@ impl Live {
                 let unread = std::mem::take(&mut listed.unread);
                 self.take_listing(listed);
                 self.warm(&unread);
+                // A fresh page and its listing cover whatever an earlier session's repair left
+                // for its retry: that retry would only ask again for what this listing holds.
+                self.gap().take();
             }
             Err(err) => return self.failure(err),
         }
