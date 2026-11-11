@@ -728,53 +728,97 @@ pub fn new_message_id() -> String {
     id
 }
 
-/// One `paginated_world` call with one section (LF V12): the header at field 1, not 100. `filter`
-/// is the browser's own, taken from the first section of the bootstrap's listing
-/// (`World::sections[0].filter`); `page_token` follows a section's field 6 (paging is untested).
-pub fn paginated_world(locale: &str, page_size: i64, filter: Option<&Value>, page_token: Option<&str>) -> String {
-    let mut section = Body::new();
-    section.int(1, page_size);
-    if let Some(filter) = filter {
-        section.raw(4, filter.clone());
-    }
-    if let Some(token) = page_token {
-        section.str(6, token);
-    }
-    // 7 = 2 and 13 = 1 on every section the browser sent. Its 9, 10, 11, 15 and 16 are left
-    // out until a redacted dump shows their values.
-    section.int(7, 2);
-    section.int(13, 1);
+/// `paginated_world` as the browser sends it when it refreshes the listing (live findings 3,
+/// D1): the header at field 1, not 100; the four sections of its smaller refresh, each a page of
+/// 30; the include flags `[4,2,5,6,7,3]` at field 4; field 9 = 0, and no field 10. The body holds
+/// no account data, so it is the same for everyone. The reply's field 4 holds every conversation
+/// of the account whatever the sections ask (D2).
+///
+/// The browser's first listing at page load sends 33 sections; the page itself carries a copy of
+/// that reply (`boot::Boot::world`), so it is never asked for. This smaller form is the only other
+/// one the browser was seen to send.
+pub fn paginated_world(locale: &str) -> String {
     let mut body = Body::new();
     body.msg(1, header(locale, Trace::Read));
-    body.list(2, [section.into_value()]);
-    body.list(4, [4, 2, 5, 6, 7, 3, 8].map(Value::from));
+    body.list(2, refresh_sections());
+    body.list(4, [4, 2, 5, 6, 7, 3].map(Value::from));
     body.int(9, 0);
-    body.list(10, [Value::from(1)]);
     body.finish()
 }
 
-/// What to ask `list_topics` for: the newest page of one conversation (LF V13a).
+/// The four sections of the browser's listing refresh (live findings 3, D1, sections 29-32 of
+/// its page load). Each: 1 = 30, 4 a filter, 9, 10, 11 = `[1]`, 15 = `[1]`. What the filters and
+/// fields 9 and 10 mean is not known; they are copied as seen.
+fn refresh_sections() -> Vec<Value> {
+    let filters: [Box<dyn Fn(&mut Body)>; 4] = [
+        Box::new(|f: &mut Body| {
+            f.int(12, 1);
+            f.list(16, [Value::Array(vec![Value::from(3)])]);
+        }),
+        Box::new(|f: &mut Body| {
+            f.int(7, 4);
+            f.int(12, 1);
+            f.list(15, [Value::Array(vec![Value::from(5)])]);
+            f.list(16, [Value::Array(vec![Value::from(3)])]);
+        }),
+        Box::new(|f: &mut Body| f.int(17, 1)),
+        Box::new(|f: &mut Body| f.int(17, 1)),
+    ];
+    filters
+        .iter()
+        .enumerate()
+        .map(|(n, filter)| {
+            let mut section = Body::new();
+            section.int(1, 30);
+            section.msg(4, |f| filter(f));
+            // `[null,[[1]],null,1]` on the first and third, `[1,[[1],[2]],null,1]` on the others.
+            section.raw(9, if n % 2 == 1 { serde_json::json!([1, [[1], [2]], null, 1]) } else { serde_json::json!([null, [[1]], null, 1]) });
+            section.raw(10, serde_json::json!([[1, 1], [1]]));
+            section.list(11, [Value::from(1)]);
+            section.list(15, [Value::from(1)]);
+            section.into_value()
+        })
+        .collect()
+}
+
+/// What to ask `list_topics` for: the newest page of one conversation, or, with `before`, the
+/// page older than a thread (live findings V13a, live findings 3 C1-C5).
 #[derive(Debug, Clone, Copy)]
 pub struct TopicsQuery<'a> {
     pub conversation: &'a ConversationRef,
-    /// Field 4.5, µs: the browser sent a per-conversation time older than the newest message.
-    /// Its meaning is not known (V13a); `None` leaves field 4 out.
+    /// Field 4.5, µs, on the opening call: in every captured call it was the conversation's read
+    /// time, listing entry field 4.2 (`ReadState::last_read`). `None` leaves field 4 out.
     pub anchor: Option<i64>,
-    /// Field 9, µs: the user revision (the listing's `World::user_revision`).
+    /// Field 9, µs: the newest user revision held (the listing's `World::user_revision`, or a
+    /// newer one from the channel).
     pub user_revision: Option<i64>,
-    /// Field 10, µs: the conversation's revision (its `ListingEntry::revision`).
+    /// Field 10, µs: the conversation's revision (listing entry field 2.1).
     pub conversation_revision: Option<i64>,
+    /// Field 4.1, µs: a scroll-up page of the threads older than this thread sort time. The reply
+    /// is then newest first, and `anchor` is not sent.
+    pub before: Option<i64>,
 }
 
-/// `list_topics` as the browser sends it on opening a conversation (LF V13a): page size 40 for a
-/// DM and 32 for a space, include flags `[3,4]` or `[3,1,4]`, 6 = 1000, 7 = 20. Fields 1 and 3
-/// are not sent.
+/// The page size of a scroll-up page (live findings 3, C5).
+pub const OLDER_PAGE: i64 = 30;
+
+/// `list_topics` as the browser sends it (LF V13a, live findings 3 C1-C5): page size 40 for a DM
+/// and 32 for a space (30 for an older page), include flags `[3,4]` or `[3,1,4]`, 6 = 1000,
+/// 7 = 20, and 11 = 2 on every call. Fields 1 and 3 are not sent. Times are JSON numbers.
 pub fn list_topics(locale: &str, query: &TopicsQuery) -> String {
     let dm = query.conversation.is_dm();
     let mut body = Body::new();
-    body.int(2, if dm { 40 } else { 32 });
-    if let Some(anchor) = query.anchor {
-        body.msg(4, |range| range.msg(5, |time| time.long(1, anchor)));
+    match query.before {
+        Some(before) => {
+            body.int(2, OLDER_PAGE);
+            body.msg(4, |range| range.long(1, before));
+        }
+        None => {
+            body.int(2, if dm { 40 } else { 32 });
+            if let Some(anchor) = query.anchor {
+                body.msg(4, |range| range.msg(5, |time| time.long(1, anchor)));
+            }
+        }
     }
     let flags: &[i64] = if dm { &[3, 4] } else { &[3, 1, 4] };
     body.list(5, flags.iter().map(|&f| Value::from(f)));
@@ -787,6 +831,7 @@ pub fn list_topics(locale: &str, query: &TopicsQuery) -> String {
     if let Some(at) = query.conversation_revision {
         body.msg(10, |r| r.long(1, at));
     }
+    body.int(11, 2);
     body.msg(100, header(locale, Trace::Read));
     body.finish()
 }
@@ -1171,29 +1216,38 @@ mod tests {
     #[test]
     fn list_topics_is_written_as_the_browser_writes_it() {
         let c = space();
-        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2) };
+        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2), before: None };
         let body = fields(&list_topics("en", &query));
         let f = |n| arrays::field(&body, n).cloned();
         assert_eq!(f(1), None);
         assert_eq!(f(2), Some(json!(32)));
         assert_eq!(f(3), None);
-        assert_eq!(f(4), Some(json!([null, null, null, null, [(T0 - 9).to_string()]])));
+        assert_eq!(f(4), Some(json!([null, null, null, null, [T0 - 9]])));
         assert_eq!(f(5), Some(json!([3, 1, 4])));
         assert_eq!(f(6), Some(json!(1000)));
         assert_eq!(f(7), Some(json!(20)));
         assert_eq!(f(8), Some(json!([[SPACE]])));
-        assert_eq!(f(9), Some(json!([(T0 - 1).to_string()])));
-        assert_eq!(f(10), Some(json!([(T0 - 2).to_string()])));
+        assert_eq!(f(9), Some(json!([T0 - 1])));
+        assert_eq!(f(10), Some(json!([T0 - 2])));
+        assert_eq!(f(11), Some(json!(2)));
         assert_header(&f(100).unwrap(), false);
 
         let d = ConversationRef::Dm(DM.to_owned());
-        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None };
+        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None, before: None };
         let body = fields(&list_topics("en", &query));
         assert_eq!(arrays::field(&body, 2), Some(&json!(40)));
         assert_eq!(arrays::field(&body, 4), None);
         assert_eq!(arrays::field(&body, 5), Some(&json!([3, 4])));
         assert_eq!(arrays::field(&body, 8), Some(&json!([null, null, [DM]])));
         assert_eq!(arrays::field(&body, 9), None);
+        assert_eq!(arrays::field(&body, 11), Some(&json!(2)));
+
+        // A scroll-up page: 30 threads older than a sort time at 4.1, no 4.5 (live findings 3, C5).
+        let query = TopicsQuery { before: Some(T0 - 5), anchor: Some(T0 - 9), ..query };
+        let body = fields(&list_topics("en", &query));
+        assert_eq!(arrays::field(&body, 2), Some(&json!(30)));
+        assert_eq!(arrays::field(&body, 4), Some(&json!([T0 - 5])));
+        assert_eq!(arrays::field(&body, 11), Some(&json!(2)));
     }
 
     #[test]
@@ -1217,33 +1271,26 @@ mod tests {
     fn mark_group_readstate_names_the_conversation_and_the_time() {
         let body = fields(&mark_group_readstate("en", &space(), T0));
         assert_eq!(arrays::field(&body, 1), Some(&json!([[SPACE]])));
-        assert_eq!(arrays::field(&body, 2), Some(&json!(T0.to_string())));
+        assert_eq!(arrays::field(&body, 2), Some(&json!(T0)));
         assert_header(arrays::field(&body, 100).unwrap(), true);
     }
 
     #[test]
-    fn paginated_world_puts_the_header_at_field_1_and_sends_one_section() {
-        let filter = json!([1, 2, null, 4]);
-        let body = fields(&paginated_world("en", 30, Some(&filter), None));
+    fn paginated_world_puts_the_header_at_field_1_and_sends_the_browsers_four_sections() {
+        let body = fields(&paginated_world("en"));
         assert_header(arrays::field(&body, 1).unwrap(), false);
         let sections = arrays::field(&body, 2).unwrap().as_array().unwrap();
-        assert_eq!(sections.len(), 1);
-        let section = &sections[0];
-        assert_eq!(arrays::field(section, 1), Some(&json!(30)));
-        assert_eq!(arrays::field(section, 4), Some(&filter));
-        assert_eq!(arrays::field(section, 6), None);
-        assert_eq!(arrays::field(section, 7), Some(&json!(2)));
-        assert_eq!(arrays::field(section, 13), Some(&json!(1)));
-        assert_eq!(arrays::field(&body, 4), Some(&json!([4, 2, 5, 6, 7, 3, 8])));
-        assert_eq!(arrays::field(&body, 5), None);
+        assert_eq!(sections.len(), 4);
+        for section in sections {
+            assert_eq!(arrays::field(section, 1), Some(&json!(30)));
+            assert!(arrays::field(section, 4).is_some());
+            assert_eq!(arrays::field(section, 11), Some(&json!([1])));
+            assert_eq!(arrays::field(section, 15), Some(&json!([1])));
+        }
+        assert_eq!(arrays::field(&body, 4), Some(&json!([4, 2, 5, 6, 7, 3])));
         assert_eq!(arrays::field(&body, 9), Some(&json!(0)));
-        assert_eq!(arrays::field(&body, 10), Some(&json!([1])));
+        assert_eq!(arrays::field(&body, 10), None);
         assert_eq!(arrays::field(&body, 100), None);
-
-        let body = fields(&paginated_world("en", 30, None, Some("tokenfake01")));
-        let section = &arrays::field(&body, 2).unwrap()[0];
-        assert_eq!(arrays::field(section, 4), None);
-        assert_eq!(arrays::field(section, 6), Some(&json!("tokenfake01")));
     }
 
     #[test]
@@ -1573,18 +1620,18 @@ mod tests {
     fn list_topics_is_the_captured_body_to_the_byte() {
         // Fields 2, 4.5, 5-10 in place, 11-99 empty, the header at 100 (LF V13a, V3).
         let c = space();
-        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2) };
+        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2), before: None };
         let expected = format!(
-            "[null,32,null,[null,null,null,null,[\"1762799999999991\"]],[3,1,4],1000,20,[[\"AAAAfake01\"]],\
-             [\"1762799999999999\"],[\"1762799999999998\"],{}[0,3,1,\"en\",{CAPS}]]",
-            nulls(89)
+            "[null,32,null,[null,null,null,null,[1762799999999991]],[3,1,4],1000,20,[[\"AAAAfake01\"]],\
+             [1762799999999999],[1762799999999998],2,{}[0,3,1,\"en\",{CAPS}]]",
+            nulls(88)
         );
         assert_eq!(list_topics("en", &query), expected);
 
         let d = ConversationRef::Dm(DM.to_owned());
-        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None };
+        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None, before: None };
         let expected =
-            format!("[null,40,null,null,[3,4],1000,20,[null,null,[\"BBBBfake02\"]],{}[0,3,1,\"en\",{CAPS}]]", nulls(91));
+            format!("[null,40,null,null,[3,4],1000,20,[null,null,[\"BBBBfake02\"]],null,null,2,{}[0,3,1,\"en\",{CAPS}]]", nulls(88));
         assert_eq!(list_topics("en", &query), expected);
     }
 
@@ -1606,11 +1653,11 @@ mod tests {
 
     #[test]
     fn mark_group_readstate_is_the_captured_body_to_the_byte() {
-        // 1 conversation, 2 the time as a decimal string, the header at 100 (LF V13b).
+        // 1 conversation, 2 the time as a JSON number (live findings 3, A2), the header at 100.
         let dm = ConversationRef::Dm(DM.to_owned());
         let text = mark_group_readstate_traced("en", &dm, T0, 12_345_678_901_234_567_890);
         let expected = format!(
-            "[[null,null,[\"BBBBfake02\"]],\"1762800000000000\",{}[\"12345678901234567890\",3,1,\"en\",{CAPS}]]",
+            "[[null,null,[\"BBBBfake02\"]],1762800000000000,{}[\"12345678901234567890\",3,1,\"en\",{CAPS}]]",
             nulls(97)
         );
         assert_eq!(text, expected);
@@ -1618,14 +1665,20 @@ mod tests {
 
     #[test]
     fn paginated_world_is_the_captured_body_to_the_byte() {
-        // The header at 1, one section (1 page size, 4 filter, 7 = 2, 13 = 1), 4 the include
-        // flags, 9 = 0 and 10 = [1] (LF V12).
-        let filter = json!([1, 2]);
+        // The header at 1, the four sections of the browser's refresh, the include flags at 4,
+        // 9 = 0 and no 10 (live findings 3, D1), written out as the capture shows it.
+        let n = nulls;
+        let tail = "[[1,1],[1]],[1],null,null,null,[1]]";
         let expected = format!(
-            "[[0,3,1,\"en\",{CAPS}],[[30,null,null,[1,2],null,null,2,null,null,null,null,null,1]],null,\
-             [4,2,5,6,7,3,8],null,null,null,null,0,[1]]"
+            "[[0,3,1,\"en\",{CAPS}],[\
+             [30,null,null,[{}1,null,null,null,[[3]]],{}[null,[[1]],null,1],{tail},\
+             [30,null,null,[{}4,{}1,null,null,[[5]],[[3]]],{}[1,[[1],[2]],null,1],{tail},\
+             [30,null,null,[{}1],{}[null,[[1]],null,1],{tail},\
+             [30,null,null,[{}1],{}[1,[[1],[2]],null,1],{tail}\
+             ],null,[4,2,5,6,7,3],null,null,null,null,0]",
+            n(11), n(4), n(6), n(4), n(4), n(16), n(4), n(16), n(4)
         );
-        assert_eq!(paginated_world("en", 30, Some(&filter), None), expected);
+        assert_eq!(paginated_world("en"), expected);
     }
 
     #[test]

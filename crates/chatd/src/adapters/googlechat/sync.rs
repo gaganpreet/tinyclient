@@ -18,11 +18,11 @@
 use super::arrays::{self, Fault};
 use super::http::{Api, CallError};
 use super::ids;
-use super::schema::{ConversationRef, UserRef};
+use super::schema::{self, ConversationRef, UserRef};
 use crate::adapters::{Command, Context};
 use crate::store::{ConversationRow, Filing, SpaceRow};
 use protocol::{ConversationKind, Group, GroupKind};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
 /// The tag of a `paginated_world` reply (V4, V12).
@@ -34,28 +34,37 @@ pub const DIRECTS: &str = "directs";
 const SPACE_NAME: &str = "Google Chat";
 /// The most rows one listing writes. Far above an account's real list; it bounds a broken one.
 const MOST: usize = 2000;
-/// A refresh asks for one section of this many, as the browser's first section does (V12).
-const PAGE: i64 = 30;
 /// Names are cut to this many characters.
 const NAME: usize = 200;
 /// How long a 429 on the listing waits, when nothing says.
 const LIMITED: Duration = Duration::from_secs(30);
 
+/// What a listing gave besides the tree: what later calls need from it.
+#[derive(Debug, Default)]
+pub struct Listed {
+    /// 1:1 DM partners the listing gave no name for, so the glue can ask `people` and then
+    /// [`name_direct`].
+    pub partners: Vec<Partner>,
+    /// Per stored conversation id, what `list_topics` sends back (live findings 3, C1-C2).
+    pub cursors: Vec<(String, Cursor)>,
+    /// The user revision (field 3): `list_topics` field 9.
+    pub user_revision: Option<i64>,
+    /// Conversations with unread messages, newest first: what connect may warm.
+    pub unread: Vec<String>,
+}
+
+/// One conversation's place in the server's history, from its listing entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cursor {
+    /// Entry 4.2, µs: how far the user has read. `list_topics` field 4.5 on the opening call.
+    pub last_read: Option<i64>,
+    /// Entry 2.1, µs: the conversation revision. `list_topics` field 10.
+    pub revision: Option<i64>,
+}
+
 /// Writes the tree and the counts to the store. `inline` is the bootstrap's copy of the listing
-/// (live findings V1, V12), read with no call; without it, one one-section `paginated_world` call.
-pub fn listing(api: &Api, ctx: &Context, inline: Option<&str>) -> Result<(), CallError> {
-    listing_partners(api, ctx, inline).map(|_| ())
-}
-
-/// One DM partner, so the glue can ask `people` for names and then [`name_direct`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Partner {
-    pub person: String,
-    pub conversation: String,
-}
-
-/// [`listing`], answering the DM partners whose names the listing did not give.
-pub fn listing_partners(api: &Api, ctx: &Context, inline: Option<&str>) -> Result<Vec<Partner>, CallError> {
+/// (live findings V1, V12), read with no call; without it, one `paginated_world` call.
+pub fn listing(api: &Api, ctx: &Context, inline: Option<&str>) -> Result<Listed, CallError> {
     let inline = inline.and_then(|text| {
         let world = arrays::parse(text, arrays::REPLY).and_then(|value| World::read(&value, &ctx.account.account));
         if world.is_none() {
@@ -71,16 +80,23 @@ pub fn listing_partners(api: &Api, ctx: &Context, inline: Option<&str>) -> Resul
     publish(ctx, &world).map_err(|why| CallError::Dropped(format!("the conversation list was not stored: {why}")))
 }
 
+/// One DM partner, so the glue can ask `people` for names and then [`name_direct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Partner {
+    pub person: String,
+    pub conversation: String,
+}
+
 /// After a new channel session or a new bootstrap: one listing refresh, then the newest page of
 /// `open`, the conversation on screen, if any. Other conversations are read when opened.
 ///
-/// This is the stand-in design §5.6 names until catch-up is seen live (V11): the refresh brings
+/// This is the stand-in design §5.6 names until catch-up is built (V11): the refresh brings
 /// the counts and the order, and the newest page is asked through `Command::Backfill`, so the
 /// command thread fetches it with the same pacing as any other history.
-pub fn repair(api: &Api, ctx: &Context, open: Option<&str>) -> Result<(), CallError> {
-    listing(api, ctx, None)?;
+pub fn repair(api: &Api, ctx: &Context, open: Option<&str>) -> Result<Listed, CallError> {
+    let listed = listing(api, ctx, None)?;
     queue_open(ctx, open);
-    Ok(())
+    Ok(listed)
 }
 
 /// Asks the command thread for the newest page of the open conversation, if it is one of ours.
@@ -114,7 +130,7 @@ pub fn name_direct(ctx: &Context, conversation_id: &str, name: &str) -> rusqlite
 
 /// One one-section `paginated_world` call.
 fn fetch(api: &Api, me: &str) -> Result<World, CallError> {
-    let text = api.rpc("paginated_world", None, world_request())?;
+    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale()))?;
     let value = arrays::reply(&text).map_err(refused)?;
     World::read(&value, me).ok_or_else(|| CallError::Dropped("Google Chat's conversation list could not be read".into()))
 }
@@ -126,32 +142,6 @@ fn refused(fault: Fault) -> CallError {
         Some(status) => CallError::Refused(u16::try_from(status).unwrap_or(500), "Google Chat refused the conversation list".into()),
         None => CallError::Dropped("Google Chat's conversation list could not be read".into()),
     }
-}
-
-/// The refresh: header at field 1 (not 100, V3), one section at field 2, the include flags the
-/// browser sends at field 4, 9 = 0 and 10 = `[1]`. Fields 5 and 7 are not sent (V12).
-///
-/// The section carries only its page size. The browser's section also has a filter (field 4)
-/// and fields 7, 9-11, 13, 15, 16 whose values we copy from the redacted capture before this
-/// is offered to users (open in tree.md); a section with only a page size is the spec's form.
-fn world_request() -> String {
-    json!([header(), [[PAGE]], null, [4, 2, 5, 6, 7, 3, 8], null, null, null, null, 0, [1]]).to_string()
-}
-
-/// The request header (V3): trace 0 on a read, client kind 3 (web), 1, the locale, and the
-/// capability array the web client sends, 2 at the sub-fields it sets.
-///
-/// The locale should be the session's (header 100.4 and `Accept-Language` agree); the glue
-/// replaces this with the shared header once `http` has it.
-fn header() -> Value {
-    const SET: &[(u32, u32)] = &[
-        (5, 6), (8, 11), (16, 29), (32, 33), (36, 38), (43, 46), (48, 48), (51, 51), (53, 56),
-        (58, 58), (60, 70), (72, 73), (75, 76), (78, 78),
-    ];
-    let caps: Vec<Value> = (1..=78)
-        .map(|f| if SET.iter().any(|(low, high)| (*low..=*high).contains(&f)) { json!(2) } else { Value::Null })
-        .collect();
-    json!([0, 3, 1, "en", caps])
 }
 
 /// The listing as decoded: only what the tree and the counts use.
@@ -173,6 +163,7 @@ struct Entry {
     sort_us: i64,
     unread: u32,
     pinned: bool,
+    cursor: Cursor,
 }
 
 impl World {
@@ -227,6 +218,10 @@ impl Entry {
             sort_us: num(arrays::field(item, 3)).unwrap_or(0),
             unread: num(state(4)).map_or(0, |n| u32::try_from(n.max(0)).unwrap_or(u32::MAX)),
             pinned: yes(state(5)),
+            cursor: Cursor {
+                last_read: num(state(2)).filter(|&at| at > 0),
+                revision: arrays::field(item, 2).and_then(|revision| num(arrays::field(revision, 1))).filter(|&at| at > 0),
+            },
         })
     }
 
@@ -244,7 +239,7 @@ impl Entry {
 }
 
 /// Writes the Space, its tree and every row's counts, and answers the DM partners to name.
-fn publish(ctx: &Context, world: &World) -> rusqlite::Result<Vec<Partner>> {
+fn publish(ctx: &Context, world: &World) -> rusqlite::Result<Listed> {
     let space = ctx.account.account.clone();
     ctx.spaces(&[SpaceRow { id: space.clone(), name: SPACE_NAME.to_owned(), icon: None, position: 0 }])?;
 
@@ -311,7 +306,11 @@ fn publish(ctx: &Context, world: &World) -> rusqlite::Result<Vec<Partner>> {
     if let Some(revision) = world.revision {
         ctx.set_note("user_rev", &revision.to_string());
     }
-    Ok(partners)
+    let cursors = listed.iter().map(|(entry, _)| (ids::conversation_id(&entry.conversation), entry.cursor)).collect();
+    let mut unread: Vec<&Entry> = listed.iter().map(|(entry, _)| *entry).filter(|entry| entry.unread > 0).collect();
+    unread.sort_by_key(|entry| std::cmp::Reverse(entry.sort_us));
+    let unread = unread.iter().map(|entry| ids::conversation_id(&entry.conversation)).collect();
+    Ok(Listed { partners, cursors, user_revision: world.revision, unread })
 }
 
 /// A reply may come as the message or wrapped in one more array (`[["dfe.w.pw", …]]`, V4).
@@ -377,6 +376,7 @@ mod tests {
     use crate::hub::Hub;
     use crate::store::Store;
     use protocol::{AccountKey, Network};
+    use serde_json::json;
     use std::sync::Arc;
 
     const ME: &str = "100000000000000000001";
@@ -467,7 +467,7 @@ mod tests {
     fn inline(ctx: &Context, text: &str) -> Vec<Partner> {
         let value = arrays::parse(text, arrays::REPLY).expect("parses");
         let world = World::read(&value, &ctx.account.account).expect("a listing");
-        publish(ctx, &world).expect("stored")
+        publish(ctx, &world).expect("stored").partners
     }
 
     fn tree(ctx: &Context) -> crate::store::Tree {
@@ -602,23 +602,16 @@ mod tests {
     }
 
     #[test]
-    fn the_refresh_asks_for_one_section_with_the_header_at_field_one() {
-        let body: Value = serde_json::from_str(&world_request()).unwrap();
-        let header = arrays::field(&body, 1).unwrap();
-        assert_eq!(arrays::field(header, 2), Some(&json!(3)), "client kind web");
-        assert_eq!(arrays::field(header, 3), Some(&json!(1)));
-        let caps = arrays::field(header, 5).unwrap().as_array().unwrap();
-        assert_eq!(caps.len(), 78);
-        assert_eq!(caps.iter().filter(|cap| **cap == json!(2)).count(), 52);
-        assert!(caps[0].is_null() && caps[4] == json!(2) && caps[77] == json!(2));
-        let sections = arrays::field(&body, 2).unwrap().as_array().unwrap();
-        assert_eq!(sections.len(), 1);
-        assert_eq!(arrays::field(&sections[0], 1), Some(&json!(PAGE)));
-        assert_eq!(arrays::field(&body, 4), Some(&json!([4, 2, 5, 6, 7, 3, 8])));
-        assert_eq!(arrays::field(&body, 5), None);
-        assert_eq!(arrays::field(&body, 7), None);
-        assert_eq!(arrays::field(&body, 9), Some(&json!(0)));
-        assert_eq!(arrays::field(&body, 10), Some(&json!([1])));
+    fn the_listing_gives_each_conversations_cursor_and_the_unread_newest_first() {
+        let ctx = ctx();
+        let value = arrays::parse(&the_world(), arrays::REPLY).unwrap();
+        let world = World::read(&value, &ctx.account.account).unwrap();
+        let listed = publish(&ctx, &world).unwrap();
+        assert_eq!(listed.user_revision, Some(NOW));
+        let fernhill = listed.cursors.iter().find(|(id, _)| id == "s.AAAAfake02").map(|(_, cursor)| *cursor).unwrap();
+        assert_eq!(fernhill, Cursor { last_read: Some(NOW - HOUR), revision: Some(NOW - 5 * HOUR) });
+        assert!(listed.unread.contains(&"s.AAAAfake02".to_owned()));
+        assert!(!listed.unread.contains(&"s.AAAAfake03".to_owned()), "nothing unread there");
     }
 
     #[test]

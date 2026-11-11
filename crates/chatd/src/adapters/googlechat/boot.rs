@@ -173,20 +173,30 @@ fn tagged<'a>(v: &'a Value, tag: &str, depth: usize) -> Option<&'a Value> {
     items.iter().find_map(|item| tagged(item, tag, depth + 1))
 }
 
-/// The registration record, read field by field. `None` when any part the channel needs is
-/// missing or of the wrong shape.
+/// The registration record, read field by field (live findings 3, E1):
+/// `["dfe.cr.rr", [uuid], [null, [null, path, [topics]], [s, ns], [ttl], handle, key], 1]`.
+/// Field 1 is the id; field 2 is the registration itself: 2.2 its config (path at 2.2.2, topics
+/// at 2.2.3), 2.3 created, 2.4 TTL, 2.5 the handle and 2.6 the key. `None` when any part the
+/// channel needs is missing or of the wrong shape.
 fn registration(record: &Value) -> Option<Registration> {
     let id = first_string(arrays::field(record, 1)?, 0)?;
-    let mut strings = Vec::new();
-    all_strings(arrays::field(record, 2)?, 0, &mut strings);
-    let path = strings.iter().position(|s| s.starts_with("/punctual/")).map(|at| strings.remove(at))?;
-    let created = arrays::field(record, 3)?;
+    let body = arrays::field(record, 2)?;
+    let config = arrays::field(body, 2)?;
+    let path = first_string(arrays::field(config, 2)?, 0)?;
+    if !path.starts_with("/punctual/") {
+        return None;
+    }
+    let mut topics = Vec::new();
+    if let Some(listed) = arrays::field(config, 3) {
+        all_strings(listed, 0, &mut topics);
+    }
+    let created = arrays::field(body, 3)?;
     let seconds = number(arrays::field(created, 1)?)?;
     let nanos = arrays::field(created, 2).and_then(number).unwrap_or(0);
-    let ttl = arrays::field(record, 4)?;
+    let ttl = arrays::field(body, 4)?;
     let ttl_s = number(ttl).or_else(|| number(arrays::field(ttl, 1)?))?;
-    let handle = first_string(arrays::field(record, 5)?, 0)?;
-    let key = first_string(arrays::field(record, 6)?, 0)?;
+    let handle = first_string(arrays::field(body, 5)?, 0)?;
+    let key = first_string(arrays::field(body, 6)?, 0)?;
     let tidy = |s: &str| !s.is_empty() && s.len() <= LONGEST_TOKEN && s.bytes().all(|b| b.is_ascii_graphic());
     let hex = handle.len() == 32 && handle.bytes().all(|b| b.is_ascii_hexdigit());
     if !tidy(&id) || !tidy(&path) || !tidy(&key) || !hex || ttl_s <= 0 {
@@ -195,7 +205,7 @@ fn registration(record: &Value) -> Option<Registration> {
     Some(Registration {
         id,
         path,
-        topics: strings.into_iter().filter(|s| s.len() <= LONGEST_TOKEN).take(16).collect(),
+        topics: topics.into_iter().filter(|s| s.len() <= LONGEST_TOKEN).take(16).collect(),
         created: (seconds, i32::try_from(nanos).ok()?),
         ttl_s,
         handle,
@@ -247,13 +257,15 @@ mod tests {
         )
     }
 
+    /// `ds:0` as live findings 3 (E2) found it: element 3 holds the page's own listing request
+    /// and its `dfe.w.pw` reply, whose field 10 is the registration; the settings are at element 7.
     fn ds0() -> String {
         format!(
-            "[[\"dfe.w.pw\",[[\"dfe.w.ws\",30]],\"AAAAfake012\",[\"1762800000000000\"],[[[[\"AAAAfake01\"]],\"Fernhill Collective\"]]],\
-             [\"dfe.uset.gus\",,1],\
+            "[null,null,[[[0,3,1,\"en\"]],[\"dfe.w.pw\",[[\"dfe.w.ws\",30]],\"AAAAfake012\",[\"1762800000000000\"],[[[[\"AAAAfake01\"]],\"Fernhill Collective\"]],\
+             null,null,null,null,null,\
              [\"dfe.cr.rr\",[\"00000000-0000-4000-8000-000000000001\"],\
-             [\"/punctual/prod-dynamite-prod-04-us/user-targeted-changes\",[[\"\"],[\"user-state-changes\"],[\"group-state-changes\"]]],\
-             [\"1762800000\",123456789],[3600],\"{HANDLE}\",\"fakekey01\"]]"
+             [null,[null,\"/punctual/prod-dynamite-prod-04-us/user-targeted-changes\",[\"\",\"user-state-changes\",\"group-state-changes\"]],\
+             [1762800000,123456789],[3600],\"{HANDLE}\",\"fakekey01\"],1]]],null,null,null,[null,[\"dfe.uset.gus\",,1]]]"
         )
     }
 

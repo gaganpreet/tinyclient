@@ -264,10 +264,11 @@ impl Body {
         self.set(field, Value::from(value));
     }
 
-    /// A 64-bit value such as a time in µs or an id, written as a decimal string, as the web
-    /// client writes them.
+    /// A 64-bit time in µs, written as a JSON number: every time in a captured request is a
+    /// number (live findings 3, A2), though replies write them as strings. Ids are strings and go
+    /// through `str`.
     pub fn long(&mut self, field: u32, value: i64) {
-        self.set(field, Value::String(value.to_string()));
+        self.set(field, Value::from(value));
     }
 
     /// Written as `1` or `0`: the web client's `create_topic` carries field 8 as `1` (V16), so
@@ -580,7 +581,7 @@ mod tests {
         let text = body.finish();
         assert_eq!(
             text,
-            r#"[null,40,null,"1762800000000000",1,0,"AAAAfake01x",[["AAAAfake01"]],[3,1,4],[null,2],[]]"#
+            r#"[null,40,null,1762800000000000,1,0,"AAAAfake01x",[["AAAAfake01"]],[3,1,4],[null,2],[]]"#
         );
         // What the writer makes, the reader reads back.
         let v = parse(&text, REPLY).unwrap();

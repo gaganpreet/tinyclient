@@ -15,7 +15,8 @@
 //! like; the web client shows them in grey but tinyclient has no words for them yet), deleted
 //! messages, and messages with no id.
 
-use super::schema::Source;
+use super::ids;
+use super::schema::{self, Source};
 use crate::adapters::Context;
 use protocol::{AccountKey, Key, MentionKind, Message, Reaction, ReplyTo, Span, Style};
 
@@ -153,8 +154,14 @@ pub fn message<'a, S: Source<'a>>(ctx: &Context, _conversation_id: &str, wire: &
 pub fn read<'a, S: Source<'a>>(msg: &S) -> Option<Parts> {
     // Message ref: 1 parent (4 thread ref: 2 thread id), 2 message id (spec §6.3).
     let reference = msg.msg(1)?;
-    let id = reference.str(2).filter(|id| !id.is_empty())?.into_owned();
-    let thread = thread_of(&reference).unwrap_or_else(|| id.clone());
+    let id = reference.str(2).filter(|id| ids::bare(id))?.into_owned();
+    // An id that is not `[A-Za-z0-9_-]` could not be stored or sent back (`ids`), so the
+    // message is left out rather than stored under a mangled id.
+    let thread = match thread_of(&reference) {
+        Some(thread) if ids::bare(&thread) => thread,
+        Some(_) => return None,
+        None => id.clone(),
+    };
 
     let mut text = msg.str(10).map(|text| text.into_owned()).unwrap_or_default();
     protocol::clip(&mut text, TEXT_LIMIT);
@@ -203,15 +210,59 @@ pub fn to_message(account: &AccountKey, parts: &Parts) -> Option<Message> {
     Some(message)
 }
 
-/// Our id for a message: the message id alone for a thread's first message, else
-/// `<thread id>.<message id>` (design §2). The same rule as `ids::message_id`, kept here so a
-/// row can be made without a `MessageRef`.
+/// Our id for a message (design §2): `ids::stored_message_id`, the one rule.
 pub fn message_id(thread: &str, id: &str) -> String {
-    if thread.is_empty() || thread == id {
-        id.to_owned()
-    } else {
-        format!("{thread}.{id}")
+    super::ids::stored_message_id(thread, id)
+}
+
+/// The row for a message `schema` decoded (a live event's), or `None` as for [`to_message`].
+/// The schema's message carries no quote and no reactions, so the row has none.
+pub fn from_schema(account: &AccountKey, wire: &schema::Message) -> Option<Message> {
+    if !ids::bare(&wire.id.id) || !ids::bare(&wire.id.thread.id) {
+        return None;
     }
+    let mut text = wire.text.clone();
+    protocol::clip(&mut text, TEXT_LIMIT);
+    let annotations = wire.annotations.iter().take(ANNOTATION_LIMIT).filter_map(from_schema_annotation).collect();
+    let parts = Parts {
+        thread: wire.id.thread.id.clone(),
+        id: wire.id.id.clone(),
+        author: Author {
+            id: wire.author.as_ref().map(|user| user.id.clone()).unwrap_or_default(),
+            name: wire.author_name.clone().unwrap_or_default(),
+            bot: wire.author.as_ref().is_some_and(|user| user.bot),
+        },
+        created: wire.created.unwrap_or(0),
+        edited: wire.edited.unwrap_or(0),
+        deleted: wire.deleted_at.unwrap_or(0),
+        text,
+        annotations,
+        client_id: wire.client_id.clone().unwrap_or_default(),
+        system: wire.system,
+        quote: None,
+        reactions: Vec::new(),
+    };
+    to_message(account, &parts)
+}
+
+/// The same reading as [`annotation`], from the schema's decoded form.
+fn from_schema_annotation(a: &schema::Annotation) -> Option<Annotation> {
+    let start = u32::try_from(a.start).ok()?;
+    let length = u32::try_from(a.length).ok().filter(|length| *length > 0)?;
+    let what = match a.kind {
+        LINK => Marked::Link(a.url.clone().filter(|url| !url.is_empty())?),
+        MENTION => {
+            let mention = a.mention.as_ref()?;
+            match mention.kind? {
+                MENTION_USER => Marked::Mention(Some(mention.user.as_ref().map(|user| user.id.clone()).filter(|id| !id.is_empty())?)),
+                MENTION_ALL => Marked::Mention(None),
+                _ => return None,
+            }
+        }
+        FORMAT => Marked::Format(Format::from_kind(a.format?)?),
+        _ => return None,
+    };
+    Some(Annotation { start, length, what })
 }
 
 /// Unix seconds and the milliseconds within them, from µs.

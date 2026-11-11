@@ -48,10 +48,17 @@ pub fn bare_conversation(conversation: &ConversationRef) -> &str {
 
 /// A head message is its own id; a reply is `<thread id>.<message id>`.
 pub fn message_id(message: &MessageRef) -> String {
-    if message.thread.id == message.id {
-        message.id.clone()
+    stored_message_id(&message.thread.id, &message.id)
+}
+
+/// The one rule for a stored message id, from the bare thread and message ids: the message id
+/// alone for a thread's first message (or when no thread is known), else
+/// `<thread id>.<message id>`. `convert` makes rows with it too, so both always agree.
+pub fn stored_message_id(thread: &str, id: &str) -> String {
+    if thread.is_empty() || thread == id {
+        id.to_owned()
     } else {
-        format!("{}.{}", message.thread.id, message.id)
+        format!("{thread}.{id}")
     }
 }
 

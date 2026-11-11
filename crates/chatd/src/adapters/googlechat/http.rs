@@ -428,17 +428,12 @@ fn fault(text: &str) -> Option<Option<u16>> {
     if !rest.starts_with("\"er\"") {
         return None;
     }
-    let reply = super::arrays::parse(text, super::arrays::REPLY);
-    let error = reply.as_ref().and_then(|reply| super::arrays::field(reply, 1));
-    // Live findings V4 read the status at field 5 counting the tag as field 1, and the codec's
-    // own test puts it at field 4 counting from after the tag: the same place. A status is
-    // three digits, so whichever of the two holds one is it.
-    let status = error.and_then(|error| {
-        [4, 5]
-            .into_iter()
-            .filter_map(|f| super::arrays::field(error, f).and_then(as_status))
-            .next()
-    });
+    // The status is at field 5 and the code at field 9, as `arrays::reply` reads them (live
+    // findings 3, B2: `[["er",null,null,null,null,403,null,null,null,7]]`).
+    let status = match super::arrays::reply(text) {
+        Err(fault) => fault.status.map(serde_json::Value::from).as_ref().and_then(as_status),
+        Ok(_) => None,
+    };
     Some(status)
 }
 
@@ -668,7 +663,7 @@ mod tests {
 
     #[test]
     fn an_er_reply_is_refused_with_words_and_not_retried() {
-        let er = ")]}'\n[[\"er\",null,null,null,403,null,null,null,7]]";
+        let er = ")]}'\n[[\"er\",null,null,null,null,403,null,null,null,7]]";
         let (fake, api) = connected(vec![(403, vec![], er.to_owned())]);
         let err = api.rpc("search_integration_actions", Some("AAAAfake01"), "[]".into()).unwrap_err();
         assert!(matches!(&err, CallError::Refused(403, words) if words.contains("search_integration_actions")), "{err:?}");
@@ -677,10 +672,10 @@ mod tests {
         let (_, api) = connected(vec![ok(er)]);
         assert!(matches!(api.rpc("a", None, "[]".into()), Err(CallError::Refused(403, _))));
         // An `er` naming 401 is a lost sign-in.
-        let (_, api) = connected(vec![ok(")]}'\n[[\"er\",null,null,null,401]]")]);
+        let (_, api) = connected(vec![ok(")]}'\n[[\"er\",null,null,null,null,401]]")]);
         assert!(matches!(api.rpc("a", None, "[]".into()), Err(CallError::SignedOut(_))));
         // One naming 503 is a try-later.
-        let (_, api) = connected(vec![(503, vec![], ")]}'\n[[\"er\",,,,503]]".into())]);
+        let (_, api) = connected(vec![(503, vec![], ")]}'\n[[\"er\",,,,,503]]".into())]);
         assert!(matches!(api.rpc("a", None, "[]".into()), Err(CallError::Dropped(_))));
     }
 
@@ -840,8 +835,9 @@ mod tests {
 
     #[test]
     fn an_er_reply_is_found_only_at_the_top() {
-        assert_eq!(fault(")]}'\n[[\"er\",null,null,null,403,null,null,null,7]]"), Some(Some(403)));
-        assert_eq!(fault(")]}'\n[[\"er\",null,null,null,null,403]]"), Some(Some(403)));
+        // The status is field 5 and nowhere else (live findings 3, B2).
+        assert_eq!(fault(")]}'\n[[\"er\",null,null,null,null,403,null,null,null,7]]"), Some(Some(403)));
+        assert_eq!(fault(")]}'\n[[\"er\",null,null,null,403]]"), Some(None));
         assert_eq!(fault(")]}'\n[[\"er\"]]"), Some(None));
         assert_eq!(fault(")]}'\n[[\"dfe.t.lt\",[\"er\",1,2,3,403]]]"), None);
         assert_eq!(fault("[\"er\"]"), None);
