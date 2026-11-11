@@ -944,9 +944,9 @@ pub enum EventKind {
     #[default]
     Other,
     /// 3: the user read the conversation, here or on another device (payload 3).
-    Viewed { conversation: Option<ConversationRef>, at: Option<i64> },
+    Opened { conversation: Option<ConversationRef>, at: Option<i64> },
     /// 6: a new message (payload 6, its message at 1).
-    Posted(Message),
+    NewMessage(Message),
     /// 7: a message changed (payload 6). Spec only, not yet captured. Reactions also change a
     /// message; that is the converter's to tell apart.
     Edited(Message),
@@ -964,8 +964,8 @@ pub enum EventKind {
     },
 }
 
-pub const KIND_VIEWED: i64 = 3;
-pub const KIND_POSTED: i64 = 6;
+pub const KIND_OPENED: i64 = 3;
+pub const KIND_NEW_MESSAGE: i64 = 6;
 /// Spec only, not yet captured.
 pub const KIND_EDITED: i64 = 7;
 /// Spec only, not yet captured, as is its payload at 18.
@@ -1027,11 +1027,11 @@ impl Event {
 impl EventKind {
     fn read<'a, S: Source<'a>>(code: i64, payload: &S) -> EventKind {
         let found = match code {
-            KIND_VIEWED => payload.msg(3).map(|p| EventKind::Viewed {
+            KIND_OPENED => payload.msg(3).map(|p| EventKind::Opened {
                 conversation: p.msg(1).as_ref().and_then(ConversationRef::read),
                 at: time(&p, 2),
             }),
-            KIND_POSTED => payload.msg(6).and_then(|p| p.msg(1)).as_ref().and_then(Message::read).map(EventKind::Posted),
+            KIND_NEW_MESSAGE => payload.msg(6).and_then(|p| p.msg(1)).as_ref().and_then(Message::read).map(EventKind::NewMessage),
             KIND_EDITED => payload.msg(6).and_then(|p| p.msg(1)).as_ref().and_then(Message::read).map(EventKind::Edited),
             KIND_DELETED => payload.msg(18).and_then(|p| p.msg(1)).as_ref().and_then(MessageRef::read).map(EventKind::Deleted),
             KIND_READ_UPDATED => payload.msg(65).map(|p| EventKind::ReadUpdated {
@@ -1048,8 +1048,8 @@ impl EventKind {
     /// The conversation the payload itself names, if any.
     fn conversation(&self) -> Option<&ConversationRef> {
         match self {
-            EventKind::Viewed { conversation, .. } | EventKind::ReadUpdated { conversation, .. } => conversation.as_ref(),
-            EventKind::Posted(m) | EventKind::Edited(m) => Some(&m.id.thread.conversation),
+            EventKind::Opened { conversation, .. } | EventKind::ReadUpdated { conversation, .. } => conversation.as_ref(),
+            EventKind::NewMessage(m) | EventKind::Edited(m) => Some(&m.id.thread.conversation),
             EventKind::Deleted(r) => Some(&r.thread.conversation),
             EventKind::Other => None,
         }
@@ -1562,7 +1562,7 @@ mod tests {
             assert_eq!(e.account_rev, Some(Revision { at: T0 - 1, previous: None }));
             assert_eq!(e.conversation_revision, Some(Revision { at: T0, previous: Some(T0 - 2) }));
         }
-        let EventKind::Posted(m) = &events[0].kind else { panic!("{:?}", events[0].kind) };
+        let EventKind::NewMessage(m) = &events[0].kind else { panic!("{:?}", events[0].kind) };
         assert_eq!((m.id.id.as_str(), m.text.as_str()), ("AAAAfake0c1", "new here"));
         assert_eq!(
             events[1].kind,
@@ -1600,7 +1600,7 @@ mod tests {
         let bytes = w.finish();
         let events = Event::split(&WireView(&bytes));
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0].kind, EventKind::Viewed { conversation: Some(ConversationRef::Dm(DM.to_owned())), at: Some(T0) });
+        assert_eq!(events[0].kind, EventKind::Opened { conversation: Some(ConversationRef::Dm(DM.to_owned())), at: Some(T0) });
         assert_eq!(events[0].conversation, Some(ConversationRef::Dm(DM.to_owned())));
         assert!(matches!(&events[1].kind, EventKind::Edited(m) if m.text == "edited"));
         assert_eq!(events[1].conversation, Some(space()));

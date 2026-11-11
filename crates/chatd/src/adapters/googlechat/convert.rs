@@ -6,8 +6,9 @@
 //! are the specification's message object (spec §8.5) and annotation (spec §9.3); every name
 //! here is ours.
 //!
-//! Annotation offsets count UTF-16 code units (spec §4 [C] for what the server sends; design
-//! §4.5 keeps UTF-16 both ways until live check V16b). A `protocol::Span` counts bytes of the
+//! Annotation offsets count UTF-16 code units. That rule comes from spec §4 for what the server
+//! sends; for what we send, live check V16b must confirm it (design §4.5 keeps UTF-16 both ways
+//! until then). A `protocol::Span` counts bytes of the
 //! UTF-8 text, so every offset is mapped, and one that falls inside a character (half of an
 //! emoji's surrogate pair) moves to the end of that character instead of splitting it.
 //!

@@ -100,6 +100,9 @@ const PACE: Duration = Duration::from_millis(1500);
 /// The pause between the calls of one repair. The browser made its three within 1.6 s (live
 /// findings 2, V11).
 const REPAIR_GAP: Duration = Duration::from_millis(400);
+/// The longest a 429's Retry-After in a repair is waited out on the socket thread, which carries
+/// the live stream. A longer one leaves the gap to the command thread ([`Live::limited_in_repair`]).
+const REPAIR_WAIT_MOST: Duration = Duration::from_secs(60);
 /// The most event envelopes one catch-up reply is read for: its own page size (2000 for the
 /// user, 500 for a conversation, live findings 2 V11). It is never asked for a second page.
 const CATCH_UP_MOST: usize = 2000;
@@ -235,8 +238,16 @@ enum CaughtUp {
     Whole,
     /// Some of it, or none: the open conversation's newest page covers the rest.
     Partly,
-    /// A 429, counted and waited out: nothing more is asked in this repair.
-    Limited,
+    /// A 429, with its Retry-After: the repair stops there ([`Live::limited_in_repair`]).
+    Limited(Duration),
+}
+
+/// Whether a call on the command thread's way waits out one 429 and asks again (`Api::rpc`), or
+/// answers the 429 to its caller at once (`Api::rpc_once`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Once,
+    Never,
 }
 
 /// The conversations already asked about with a listing refresh, and when the last one went.
@@ -506,8 +517,9 @@ impl Live {
     /// revision held to the listing's, then `catch_up_group` for the conversation on screen from
     /// its newest revision held to its listing entry's. One call each, no further pages, and no
     /// `list_topics` unless a range is unknown or a reply says it is not complete; then the open
-    /// conversation's newest page instead (rules 4 and 5: no crawl). A 429 on any of them is
-    /// counted with the ladder's and waited out, and ends the repair with no page asked for.
+    /// conversation's newest page instead (rules 4 and 5: no crawl). A 429 on any of them ends
+    /// the repair: it is counted with the ladder's, its Retry-After waited out, and one call made
+    /// after it ([`Live::limited_in_repair`]).
     fn repair(&self, world: Option<&str>, registration: &mut Registration) {
         let ctx = &self.ctx;
         if self.closed().is_some() {
@@ -538,8 +550,15 @@ impl Live {
                 listed
             }
             Err(CallError::Limited { retry_after }) => {
-                self.limited_in_repair("the listing", retry_after);
-                return;
+                let mut again = || {
+                    let (listed, fresh) = sync::renewed_listing(&self.api, ctx)?;
+                    if let Some(fresh) = fresh {
+                        *registration = fresh;
+                    }
+                    self.take_listing(listed);
+                    Ok(())
+                };
+                return self.limited_in_repair("the listing", retry_after, open.as_deref(), &mut again);
             }
             Err(err) => {
                 self.close(&err);
@@ -557,8 +576,15 @@ impl Live {
                 if ctx.pause(REPAIR_GAP) {
                     return;
                 }
-                match self.catch_up(schema::CATCH_UP_USER, None, schema::catch_up_user(&self.api.locale(), from, to)) {
-                    CaughtUp::Limited => return,
+                let body = schema::catch_up_user(&self.api.locale(), from, to);
+                match self.catch_up(schema::CATCH_UP_USER, None, body.clone()) {
+                    CaughtUp::Limited(retry_after) => {
+                        let mut again = || match self.catch_up(schema::CATCH_UP_USER, None, body.clone()) {
+                            CaughtUp::Limited(retry_after) => Err(CallError::Limited { retry_after }),
+                            _ => Ok(()),
+                        };
+                        return self.limited_in_repair(schema::CATCH_UP_USER, retry_after, open.as_deref(), &mut again);
+                    }
                     caught => caught == CaughtUp::Whole,
                 }
             }
@@ -574,7 +600,8 @@ impl Live {
                 }
                 let body = schema::catch_up_group(&self.api.locale(), &conversation, from, to);
                 match self.catch_up(schema::CATCH_UP_GROUP, Some(conversation.id()), body) {
-                    CaughtUp::Limited => return,
+                    // The retry is the open conversation's page, so `again` is never asked.
+                    CaughtUp::Limited(retry_after) => return self.limited_in_repair(schema::CATCH_UP_GROUP, retry_after, Some(&open), &mut || Ok(())),
                     caught => caught == CaughtUp::Whole,
                 }
             }
@@ -586,17 +613,60 @@ impl Live {
         }
     }
 
-    /// A 429 in a repair: counted with the connect's and the ladder's, and its Retry-After waited
-    /// out here on the socket thread. The rest of the repair is not asked for, nor the open
-    /// conversation's newest page, which would be one more call inside the Retry-After; the next
-    /// repair, or opening the conversation, brings what was missed.
-    fn limited_in_repair(&self, what: &str, retry_after: Duration) {
+    /// A 429 in a repair, as rule 7 says (docs 07 §5): wait out the full Retry-After, try once
+    /// more, then tell the user. The 429 is counted with the connect's and the ladder's, and the
+    /// rest of the repair is not asked for. Once the full Retry-After has passed, exactly one call
+    /// goes: the open conversation's newest page, which brings what the gap held there, or, with
+    /// no conversation open, the limited call again (`again`). A 429 on that call is counted too,
+    /// so the account says it was slowed; nothing more is tried in this repair.
+    ///
+    /// The socket thread carries the live stream, so it waits here at most [`REPAIR_WAIT_MOST`].
+    /// A longer Retry-After is not waited out on it, and nothing is called early instead: the
+    /// stream goes on at once, and the open conversation's newest page is left to the command
+    /// thread, queued by a timer thread only after the full Retry-After (that page then follows
+    /// the command thread's own 429 rule). With no conversation open, nothing is queued: the next
+    /// repair, or opening a conversation, brings what was missed.
+    fn limited_in_repair(&self, what: &str, retry_after: Duration, open: Option<&str>, again: &mut dyn FnMut() -> Result<(), CallError>) {
+        let ctx = &self.ctx;
         tracing::info!("googlechat: {what} in a repair was limited for {} s", retry_after.as_secs());
         self.limited();
-        let _ = self.ctx.pause(retry_after);
+        if retry_after > REPAIR_WAIT_MOST {
+            if let Some(open) = open {
+                let (later, open) = (ctx.clone(), open.to_owned());
+                let timer = std::thread::Builder::new().name("googlechat-gap".into()).spawn(move || {
+                    if !later.pause(retry_after) {
+                        sync::queue_open(&later, Some(&open));
+                    }
+                });
+                if let Err(err) = timer {
+                    tracing::info!("googlechat: the gap's page was not queued: {err}");
+                }
+            }
+            return;
+        }
+        if ctx.pause(retry_after) || self.closed().is_some() {
+            return;
+        }
+        let again = match open {
+            Some(open) => self.newest_page(open, Wait::Never),
+            None => again(),
+        };
+        self.save_cookies();
+        match again {
+            Ok(()) => {}
+            Err(CallError::Limited { retry_after }) => {
+                tracing::info!("googlechat: the retry after {what} in a repair was limited for {} s", retry_after.as_secs());
+                self.limited();
+            }
+            Err(err) => {
+                self.close(&err);
+                tracing::info!("googlechat: the retry after {what} in a repair failed: {}", super::net::redact(&format!("{err:?}")));
+            }
+        }
     }
 
-    /// One catch-up call, with no wait of its own after a 429 (`Api::rpc_once`); each event in its
+    /// One catch-up call, with no wait of its own after a 429 (`Api::rpc_once`): the 429 is
+    /// answered to the repair, which counts it. Each event in its
     /// reply (field 2, envelopes as positional arrays with the binary envelope's field numbers)
     /// goes the way a stream event goes.
     fn catch_up(&self, method: &str, space: Option<&str>, body: String) -> CaughtUp {
@@ -604,10 +674,7 @@ impl Live {
         self.save_cookies();
         let reply = match text.and_then(|text| arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))) {
             Ok(reply) => reply,
-            Err(CallError::Limited { retry_after }) => {
-                self.limited_in_repair(method, retry_after);
-                return CaughtUp::Limited;
-            }
+            Err(CallError::Limited { retry_after }) => return CaughtUp::Limited(retry_after),
             Err(err) => {
                 self.close(&err);
                 tracing::info!("googlechat: {method} failed: {}", super::net::redact(&format!("{err:?}")));
@@ -674,7 +741,7 @@ impl Live {
             }
         }
         let stored = match &event.kind {
-            EventKind::Posted(message) => {
+            EventKind::NewMessage(message) => {
                 // Our own send comes back on the stream; the `create_topic` reply gave its row.
                 if send::is_echo(&message.id.id) || message.client_id.as_deref().is_some_and(send::is_echo) {
                     return;
@@ -688,7 +755,7 @@ impl Live {
                 }
                 ctx.deleted(&ids::conversation_id(&reference.thread.conversation), &ids::message_id(reference))
             }
-            EventKind::Viewed { conversation, at } => match conversation.as_ref().or(event.conversation.as_ref()) {
+            EventKind::Opened { conversation, at } => match conversation.as_ref().or(event.conversation.as_ref()) {
                 Some(conversation) => self.read_elsewhere(conversation, at.unwrap_or_else(|| crate::hub::now() * 1_000_000)),
                 None => Ok(()),
             },
@@ -775,7 +842,7 @@ impl Live {
     fn backfill(&self, conversation_id: &str) {
         match self.closed() {
             Some(closed) => tracing::info!("googlechat: no page asked for: {}", closed.words()),
-            None => self.report(self.newest_page(conversation_id)),
+            None => self.report(self.newest_page(conversation_id, Wait::Once)),
         }
     }
 
@@ -849,7 +916,7 @@ impl Live {
     }
 
     /// The newest page of one conversation (`list_topics`, the opening call).
-    fn newest_page(&self, conversation_id: &str) -> Result<(), CallError> {
+    fn newest_page(&self, conversation_id: &str, wait: Wait) -> Result<(), CallError> {
         let conversation = conversation(conversation_id)?;
         let (cursor, account_rev) = {
             let held = self.held();
@@ -862,7 +929,7 @@ impl Live {
             conversation_revision: cursor.revision,
             before: None,
         };
-        self.page(conversation_id, &conversation, &query)
+        self.page(conversation_id, &conversation, &query, wait)
     }
 
     /// The page before `before`, a stored message: the scroll-up call (live findings 3, C5).
@@ -881,12 +948,15 @@ impl Live {
             conversation_revision: cursor.revision,
             before: Some(stored.sent * 1_000_000 + i64::from(stored.sent_subsec_millis) * 1_000),
         };
-        self.page(conversation_id, &conversation, &query)
+        self.page(conversation_id, &conversation, &query, Wait::Once)
     }
 
-    fn page(&self, conversation_id: &str, conversation: &ConversationRef, query: &schema::TopicsQuery) -> Result<(), CallError> {
+    fn page(&self, conversation_id: &str, conversation: &ConversationRef, query: &schema::TopicsQuery, wait: Wait) -> Result<(), CallError> {
         let body = schema::list_topics(&self.api.locale(), query);
-        let text = self.api.rpc(schema::LIST_TOPICS, Some(conversation.id()), body)?;
+        let text = match wait {
+            Wait::Once => self.api.rpc(schema::LIST_TOPICS, Some(conversation.id()), body),
+            Wait::Never => self.api.rpc_once(schema::LIST_TOPICS, Some(conversation.id()), body),
+        }?;
         let reply = arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))?;
         if let Some(tag) = arrays::tag(&reply).filter(|tag| *tag != schema::TAG_TOPICS) {
             return Err(CallError::from(schema::Bad::Tag(tag.to_owned())));
@@ -927,7 +997,7 @@ impl Live {
             if n > 0 && (self.ctx.pause(PREVIEW_GAP) || self.closed().is_some()) {
                 return;
             }
-            self.report(self.newest_page(id));
+            self.report(self.newest_page(id, Wait::Once));
         }
     }
 

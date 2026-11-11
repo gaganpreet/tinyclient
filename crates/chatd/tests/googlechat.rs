@@ -1193,9 +1193,13 @@ fn a_429_on_the_long_poll_is_waited_out_before_a_new_session_is_chosen() {
     assert!(status.required.is_empty(), "one 429 was said on the account: {}", status.required);
 }
 
-#[test]
-fn a_429_in_a_repair_is_counted_and_waited_out_with_no_further_call() {
-    let world = World::start();
+/// The calls to `/api` after `after`, but for read marks, which the repair never sends.
+fn calls_after(world: &World, after: Duration) -> Vec<fake::Call> {
+    world.fake.rpcs().into_iter().filter(|call| call.at > after && call.rpc() != Some("mark_group_readstate")).collect()
+}
+
+/// Watches Fernhill, with its page and one message from the stream in the store.
+fn watching_fernhill(world: &World) -> Key {
     world.ready();
     let fernhill = ours(FERNHILL);
     world.until("Fernhill's page", || Some(world.messages(&fernhill)).filter(|messages| !messages.is_empty()));
@@ -1203,37 +1207,125 @@ fn a_429_in_a_repair_is_counted_and_waited_out_with_no_further_call() {
     world.fake.push_message(FERNHILL, "fakeMsg0601", BO, "Before the gap.");
     world.until("the message before the gap", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0601"));
     world.settled(Duration::from_secs(2));
-    let pages = world.fake.rpc("list_topics").len();
+    fernhill
+}
+
+#[test]
+fn a_429_in_a_repair_is_waited_out_then_one_page_brings_the_gap() {
+    let world = World::start();
+    let fernhill = watching_fernhill(&world);
     const RETRY_AFTER: Duration = Duration::from_secs(3);
 
-    // The listing that starts the repair is limited: asked once, not waited out and asked again,
-    // and no history page goes inside its Retry-After.
+    // The listing that starts the repair is limited: it is not asked again, nothing goes inside
+    // its Retry-After, and then exactly one call, the open conversation's newest page, brings
+    // what the gap held.
     world.fake.refuse_resume(true);
     world.fake.miss_message(FERNHILL, "fakeMsg0602", ADA, "Said in the gap.");
     world.fake.script("paginated_world", Reply::too_many(RETRY_AFTER.as_secs() as u32));
     world.fake.lose_session();
     let listing = world.until("the limited listing", || world.fake.rpc("paginated_world").pop());
-    sleep(RETRY_AFTER + Duration::from_secs(2));
-    assert_eq!(world.fake.rpc("paginated_world").len(), 1, "the limited listing was asked again");
-    assert!(world.fake.rpc("catch_up_user").is_empty() && world.fake.rpc("catch_up_group").is_empty(), "a catch-up went after the 429");
-    assert_eq!(world.fake.rpc("list_topics").len(), pages, "a history page went after the 429");
-    assert_eq!(world.status().unwrap().link, Link::Connected);
+    world.until("the message from the gap", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0602"));
+    world.settled(Duration::from_secs(2));
+    let after = calls_after(&world, listing.at);
+    assert_eq!(after.len(), 1, "after the 429: {:?}", after.iter().map(|call| call.rpc()).collect::<Vec<_>>());
+    assert_eq!(after[0].rpc(), Some("list_topics"));
+    assert_eq!(after[0].conversation().as_deref(), Some(FERNHILL));
+    assert!(after[0].at - listing.at >= RETRY_AFTER, "the page came {:?} after the 429", after[0].at - listing.at);
+    let status = world.status().unwrap();
+    assert_eq!(status.link, Link::Connected);
+    assert!(status.required.is_empty(), "one 429 was said on the account: {}", status.required);
 
-    // The next repair: catch_up_user is limited, so neither catch_up_group nor a page follows.
+    // The next repair: catch_up_user is limited, so neither catch_up_group follows nor the
+    // catch-up is asked again; one page after the Retry-After brings the second gap.
     world.fake.refuse_resume(true);
     world.fake.miss_message(FERNHILL, "fakeMsg0603", ADA, "Said in the second gap.");
     world.fake.script("catch_up_user", Reply::too_many(RETRY_AFTER.as_secs() as u32));
     world.fake.lose_session();
     let user = world.until("the limited catch_up_user", || world.fake.rpc("catch_up_user").pop());
     assert!(user.at > listing.at);
-    sleep(RETRY_AFTER + Duration::from_secs(2));
-    assert_eq!(world.fake.rpc("catch_up_user").len(), 1, "the limited catch-up was asked again");
-    assert!(world.fake.rpc("catch_up_group").is_empty(), "catch_up_group went after the 429");
-    assert_eq!(world.fake.rpc("list_topics").len(), pages, "a history page went after the 429");
+    world.until("the message from the second gap", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0603"));
+    world.settled(Duration::from_secs(2));
+    let after = calls_after(&world, user.at);
+    assert_eq!(after.len(), 1, "after the 429: {:?}", after.iter().map(|call| call.rpc()).collect::<Vec<_>>());
+    assert_eq!(after[0].rpc(), Some("list_topics"));
+    assert!(after[0].at - user.at >= RETRY_AFTER, "the page came {:?} after the 429", after[0].at - user.at);
 
     // Delivery still works on the session.
     world.fake.push_message(FERNHILL, "fakeMsg0604", BO, "After the gaps.");
     world.until("a message after the repairs", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0604"));
+}
+
+#[test]
+fn a_429_in_a_repair_and_on_its_retry_says_so_on_the_account() {
+    let world = World::start();
+    let fernhill = watching_fernhill(&world);
+    const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0602", ADA, "Said in the gap.");
+    world.fake.script("paginated_world", Reply::too_many(RETRY_AFTER.as_secs() as u32));
+    world.fake.script("list_topics", Reply::too_many(RETRY_AFTER.as_secs() as u32));
+    world.fake.lose_session();
+    let said = world.until("the account to say it was slowed", || world.status().map(|status| status.required).filter(|required| !required.is_empty()));
+    assert!(said.contains("slow down"), "{said}");
+    let listing = world.fake.rpc("paginated_world").pop().unwrap();
+    world.settled(Duration::from_secs(2));
+    // The retry was the one call, and it was not tried again.
+    let after = calls_after(&world, listing.at);
+    assert_eq!(after.len(), 1, "after the 429: {:?}", after.iter().map(|call| call.rpc()).collect::<Vec<_>>());
+    assert_eq!(after[0].rpc(), Some("list_topics"));
+    assert!(world.messages(&fernhill).iter().all(|message| message.id != "fakeMsg0602"));
+}
+
+#[test]
+fn a_long_retry_after_in_a_repair_keeps_the_stream_going_and_calls_nothing_early() {
+    let world = World::start();
+    let fernhill = watching_fernhill(&world);
+
+    // Longer than the socket thread waits in a repair: the stream goes on at once, and nothing
+    // is asked within the Retry-After.
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0602", ADA, "Said in the gap.");
+    world.fake.script("paginated_world", Reply::too_many(600));
+    world.fake.lose_session();
+    let listing = world.until("the limited listing", || world.fake.rpc("paginated_world").pop());
+    world.fake.push_message(FERNHILL, "fakeMsg0605", BO, "Right after.");
+    world.within(Duration::from_secs(5), "the stream to go on", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0605"));
+    sleep(Duration::from_secs(3));
+    let after = calls_after(&world, listing.at);
+    assert!(after.is_empty(), "inside the Retry-After: {:?}", after.iter().map(|call| call.rpc()).collect::<Vec<_>>());
+    assert_eq!(world.status().unwrap().link, Link::Connected);
+}
+
+#[test]
+fn a_429_in_a_repair_then_on_the_long_poll_says_so_goes_offline_and_waits_out_the_second() {
+    let world = World::start();
+    watching_fernhill(&world);
+    const RETRY_AFTER: Duration = Duration::from_secs(3);
+
+    // The repair's 429 is the first since the connect that worked; its retry works.
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0602", ADA, "Said in the gap.");
+    world.fake.script("paginated_world", Reply::too_many(RETRY_AFTER.as_secs() as u32));
+    world.fake.lose_session();
+    let listing = world.until("the limited listing", || world.fake.rpc("paginated_world").pop());
+    world.until("the page after the 429", || calls_after(&world, listing.at).pop());
+    world.settled(Duration::from_secs(1));
+    assert!(world.status().unwrap().required.is_empty());
+
+    // The long poll of the same session is limited: the second 429.
+    let polls = world.fake.polls().len();
+    world.fake.limit_polls(1, RETRY_AFTER.as_secs() as u32);
+    world.fake.end_poll();
+    let status = world.until("the account to say it was slowed", || world.status().filter(|status| !status.required.is_empty()));
+    assert!(status.required.contains("slow down"), "{}", status.required);
+    assert_eq!(status.link, Link::Offline);
+    let limited = world.fake.polls()[polls].clone();
+    // The ladder is not started: the next try is a new page, after the second Retry-After.
+    world.until("the next connect", || world.status().filter(|status| status.link == Link::Connected && status.required.is_empty()));
+    let pages = world.fake.bootstraps();
+    assert_eq!(pages.len(), 2, "one new page, from the next connect");
+    assert!(pages[1].at - limited.at >= RETRY_AFTER, "the next page came {:?} after the 429", pages[1].at - limited.at);
 }
 
 #[test]

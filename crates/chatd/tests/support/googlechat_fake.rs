@@ -805,7 +805,22 @@ impl Fake {
                     FERNHILL | ORCHARD | DM_ADA => fixture(&format!("topics.{id}.json")),
                     _ => json!(["dfe.t.lt", [], [], [now_us().to_string()], true, true, []]).to_string(),
                 };
-                Reply::rpc(text.trim())
+                // The newest page also holds what the client missed in this conversation, each
+                // message the head of its own thread, after the fixture's.
+                let mut page: Value = serde_json::from_str(text.trim()).expect("a topics page");
+                for missed in self.missed.lock().unwrap().iter().filter(|missed| missed.conversation == id && missed.payload[11] == 6) {
+                    let message = missed.payload[5][0].clone();
+                    let at = missed.at.to_string();
+                    let head = message[0][1].clone();
+                    let mut thread = vec![Value::Null; 15];
+                    thread[0] = json!([null, head, conversation_ref(&id)]);
+                    thread[1] = at.clone().into();
+                    thread[6] = json!([message]);
+                    thread[12] = json!([1]);
+                    thread[14] = at.into();
+                    page[1].as_array_mut().expect("the threads").push(Value::Array(thread));
+                }
+                Reply::rpc(&page.to_string())
             }
             "create_topic" => self.create_topic(call),
             "mark_group_readstate" => {
@@ -821,7 +836,7 @@ impl Fake {
             "heartbeat" => Reply::rpc(r#"["dfe.hb.hbr"]"#),
             "get_group" => Reply::rpc(&json!(["dfe.g.gg", [conversation_ref(&call.conversation().unwrap_or_default())]]).to_string()),
             "list_members" => Reply::rpc(r#"["dfe.mem.lm",[]]"#),
-            // [C] spec §7.1 shape, not seen in the capture (V23 decides the call).
+            // The reply shape is from spec §7.1, not yet captured (V23 decides the call).
             "get_members" => {
                 let people = [(ME, ME_NAME, ME_EMAIL), (ADA, "Ada Example", "ada@example.invalid"), (BO, "Bo Example", "bo@example.invalid")];
                 let members: Vec<Value> = people.iter().map(|(id, name, email)| json!([[[id, 0], name, null, email]])).collect();
