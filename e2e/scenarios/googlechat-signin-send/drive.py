@@ -286,25 +286,30 @@ class Keys:
         for vk in reversed(vks):
             self._windows_send(vk=vk, flags=0x0002)
 
-    # macOS: TinyLabHelper posts the key to the app's process only.
-    def _mac_key(self, combo):
+    # macOS: TinyLabHelper, started through LaunchServices as the smoke driver starts it, posts
+    # the key to the app's process only and lists that process's windows.
+    def _mac_helper(self, *args):
         helper = os.environ.get("E2E_HELPER", "")
         if not helper:
             raise RuntimeError("E2E_HELPER is not set")
-        fd, path = tempfile.mkstemp(prefix="key-", dir=OUT)
+        fd, path = tempfile.mkstemp(prefix="helper-", dir=OUT)
         os.close(fd)
-        subprocess.run(["open", "-W", "-n", "--stdout", path, "--stderr", path, "-a", helper, "--args",
-                        "key", "--pid", str(self.pid), "--combo", combo], capture_output=True, timeout=30)
+        subprocess.run(["open", "-W", "-n", "--stdout", path, "--stderr", path, "-a", helper, "--args"] + list(args),
+                       capture_output=True, timeout=30)
         with open(path, encoding="utf-8", errors="replace") as handle:
             said = handle.read()
         os.remove(path)
+        return said
+
+    def _mac_key(self, combo):
+        said = self._mac_helper("key", "--pid", str(self.pid), "--combo", combo)
         if not said.startswith("ok"):
             raise RuntimeError("key %s: %s" % (combo, said.strip()))
 
     def front(self):
         """The app's window in front with the keys, filling the screen as in the smoke run."""
         if MAC:
-            return True
+            return '"id"' in self._mac_helper("windows", "--pid", str(self.pid))
         if WINDOWS:
             found = []
             proc = self.ctypes.WINFUNCTYPE(self.ctypes.c_bool, self.ctypes.c_void_p, self.ctypes.c_void_p)
