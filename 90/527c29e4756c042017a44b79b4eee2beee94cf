@@ -1,0 +1,38 @@
+crates/chatd/src/adapters/googlechat/sync.rs
+  s_df8053a480300c::t_ff8aa7af0b42bc 7
+  s_df8053a480300c::t_97552b99e010f7 19,65-67,95-106,109-111,142,233,622-623
+crates/chatd/src/adapters/googlechat.rs
+  s_df8053a480300c::t_29b8e3055a5c75 66,93-98,184-186,236,247-248,264-266,271-274,279-282,289-290,293-298,317-326,330-378,380-386,388-405,435,437-446
+  s_df8053a480300c::t_6ee57646015689 22-27
+crates/chatd/src/adapters/googlechat/channel.rs
+  s_df8053a480300c::t_1de4ee67bbd4ad 1715-1716
+  s_df8053a480300c::t_016c34a30614ef 22-27,34,36,72-76,78-81,116-134,171-180,197-201,220-221,246-250,256-257,287,289-292,294-295,303-306,315-316,321,404-429,432,435,489,496,506-517,685-689,700-705,707-708,710-720,722-723,730-741,758-764,767-772,789-799,847-850,859-869
+  s_df8053a480300c::t_4361f76b488c5c 30-32
+  s_df8053a480300c::t_1eda7ef585f88e 1685-1689
+  s_df8053a480300c::t_e244bb0559e71b 1417,1428-1434,1450-1463,1481,1497,1537,1567,1587,1591,1598,1603,1611,1654,1667-1684,1690-1714,1717-1752
+  s_df8053a480300c::t_0346cd3f1a0420 17-19
+  s_df8053a480300c::t_7dabfe9f1e24d0 64-68,258,288,553-584,595
+  s_df8053a480300c::t_ba848d98291ea4 1753-1776
+crates/chatd/src/adapters/googlechat/boot.rs
+  s_df8053a480300c::t_57c0e9b0add4c2 164-169
+crates/chatd/src/adapters/googlechat/schema.rs
+  s_df8053a480300c::t_7a2bf4429fe31f 672-675,753,757-761,765,770-809,1345,1359-1362,1763
+  s_df8053a480300c::t_4b126627413b88 1736-1747
+  s_df8053a480300c::t_95b81e852c0f07 1735
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "90527c29e4756c042017a44b79b4eee2beee94cf",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
