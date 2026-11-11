@@ -1,5 +1,19 @@
 //! Binary protobuf, read and written by hand: varints, tags, length-delimited fields, and unknown
 //! fields skipped. Field numbers come from the specification; every name here is ours.
+//!
+//! Every field we send is a plain int, bool, string, bytes or message (spec §4), so there is no
+//! zigzag and no fixed-width writer. The reader borrows from the input and never allocates, so a
+//! field we do not ask for costs nothing but a skip. Input is from the network: a bad length, a
+//! varint that runs past ten bytes, or a group stops the reader instead of panicking.
+
+/// Wire types, from the public protobuf encoding guide.
+const VARINT: u8 = 0;
+const FIXED64: u8 = 1;
+const LEN: u8 = 2;
+const FIXED32: u8 = 5;
+
+/// The largest field number protobuf allows (2^29 - 1).
+const MAX_FIELD: u64 = (1 << 29) - 1;
 
 /// Builds one message, field by field.
 #[derive(Debug, Default)]
@@ -10,29 +24,48 @@ impl Writer {
         Writer(Vec::new())
     }
 
-    pub fn varint(&mut self, _field: u32, _value: u64) {
-        todo!()
+    fn raw_varint(&mut self, mut value: u64) {
+        while value >= 0x80 {
+            self.0.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        self.0.push(value as u8);
     }
 
-    pub fn bool(&mut self, _field: u32, _value: bool) {
-        todo!()
+    fn tag(&mut self, field: u32, wire_type: u8) {
+        self.raw_varint(u64::from(field) << 3 | u64::from(wire_type));
     }
 
-    pub fn int64(&mut self, _field: u32, _value: i64) {
-        todo!()
+    pub fn varint(&mut self, field: u32, value: u64) {
+        self.tag(field, VARINT);
+        self.raw_varint(value);
     }
 
-    pub fn string(&mut self, _field: u32, _value: &str) {
-        todo!()
+    pub fn bool(&mut self, field: u32, value: bool) {
+        self.varint(field, u64::from(value));
     }
 
-    pub fn bytes(&mut self, _field: u32, _value: &[u8]) {
-        todo!()
+    /// A negative int64 is written as its ten-byte two's complement, as protobuf does.
+    pub fn int64(&mut self, field: u32, value: i64) {
+        self.varint(field, value as u64);
+    }
+
+    pub fn string(&mut self, field: u32, value: &str) {
+        self.bytes(field, value.as_bytes());
+    }
+
+    pub fn bytes(&mut self, field: u32, value: &[u8]) {
+        self.tag(field, LEN);
+        self.raw_varint(value.len() as u64);
+        self.0.extend_from_slice(value);
     }
 
     /// A nested message, built by `build` and written length-delimited.
-    pub fn message(&mut self, _field: u32, _build: impl FnOnce(&mut Writer)) {
-        todo!()
+    pub fn message(&mut self, field: u32, build: impl FnOnce(&mut Writer)) {
+        // The length goes before the body, so the body is built on its own first.
+        let mut inner = Writer::new();
+        build(&mut inner);
+        self.bytes(field, &inner.0);
     }
 
     pub fn finish(self) -> Vec<u8> {
@@ -59,22 +92,268 @@ impl<'a> Fields<'a> {
     pub fn new(msg: &'a [u8]) -> Fields<'a> {
         Fields { rest: msg }
     }
+
+    /// At most ten bytes; a tenth byte above 1 would overflow 64 bits.
+    fn varint(&mut self) -> Option<u64> {
+        let mut value = 0u64;
+        for i in 0..10 {
+            let (&byte, rest) = self.rest.split_first()?;
+            self.rest = rest;
+            if i == 9 && byte > 1 {
+                return None;
+            }
+            value |= u64::from(byte & 0x7f) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn take(&mut self, len: u64) -> Option<&'a [u8]> {
+        // Compared as u64 so a huge length cannot wrap on a 32-bit target.
+        if len > self.rest.len() as u64 {
+            return None;
+        }
+        let (taken, rest) = self.rest.split_at(len as usize);
+        self.rest = rest;
+        Some(taken)
+    }
+
+    fn field(&mut self) -> Option<(u32, Value<'a>)> {
+        let tag = self.varint()?;
+        let field = tag >> 3;
+        if field == 0 || field > MAX_FIELD {
+            return None;
+        }
+        let value = match (tag & 7) as u8 {
+            VARINT => Value::Varint(self.varint()?),
+            FIXED64 => Value::Fixed64(u64::from_le_bytes(self.take(8)?.try_into().ok()?)),
+            LEN => {
+                let len = self.varint()?;
+                Value::Bytes(self.take(len)?)
+            }
+            FIXED32 => Value::Fixed32(u32::from_le_bytes(self.take(4)?.try_into().ok()?)),
+            // Groups (3 and 4) are deprecated and nothing in the spec uses them; 6 and 7 do not
+            // exist. Skipping a group would mean nesting, so the message is taken as broken.
+            _ => return None,
+        };
+        Some((field as u32, value))
+    }
 }
 
 impl<'a> Iterator for Fields<'a> {
     type Item = (u32, Value<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        todo!()
+        let found = self.field();
+        if found.is_none() {
+            // Once the bytes stop parsing, nothing after them can be trusted.
+            self.rest = &[];
+        }
+        found
     }
 }
 
 /// The value of field `f`, if the message has it.
-pub fn get<'a>(_msg: &'a [u8], _f: u32) -> Option<Value<'a>> {
-    todo!()
+///
+/// The last one wins, as protobuf says for a field that is written more than once.
+pub fn get<'a>(msg: &'a [u8], f: u32) -> Option<Value<'a>> {
+    all(msg, f).last()
 }
 
 /// Every value of field `f`, for repeated fields.
 pub fn all<'a>(msg: &'a [u8], f: u32) -> impl Iterator<Item = Value<'a>> {
     Fields::new(msg).filter_map(move |(field, value)| (field == f).then_some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint_bytes(value: u64) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.raw_varint(value);
+        writer.finish()
+    }
+
+    #[test]
+    fn varints_take_one_to_ten_bytes_and_read_back() {
+        for len in 1..=10u32 {
+            // The smallest and the largest value of each length.
+            let low = if len == 1 { 0 } else { 1u64 << (7 * (len - 1)) };
+            let high = if len == 10 { u64::MAX } else { (1u64 << (7 * len)) - 1 };
+            for value in [low, high] {
+                let mut writer = Writer::new();
+                writer.varint(1, value);
+                let bytes = writer.finish();
+                assert_eq!(bytes.len() as u32, 1 + len, "value {value}");
+                assert_eq!(get(&bytes, 1), Some(Value::Varint(value)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_varint_longer_than_ten_bytes_or_over_64_bits_is_refused() {
+        let mut eleven = vec![0x08];
+        eleven.extend([0x80; 10]);
+        eleven.push(0x00);
+        assert_eq!(Fields::new(&eleven).next(), None);
+        let mut overflow = vec![0x08];
+        overflow.extend([0xff; 9]);
+        overflow.push(0x02);
+        assert_eq!(Fields::new(&overflow).next(), None);
+    }
+
+    #[test]
+    fn every_kind_of_field_round_trips() {
+        let mut writer = Writer::new();
+        writer.varint(1, 300);
+        writer.bool(2, true);
+        writer.bool(3, false);
+        writer.int64(4, -1);
+        writer.int64(5, 1_700_000_000_000_000);
+        writer.string(6, "héllo");
+        writer.bytes(7, &[0, 1, 255]);
+        writer.message(8, |inner| {
+            inner.string(1, "space");
+            inner.message(2, |deeper| deeper.varint(1, 7));
+        });
+        writer.message(9, |_| {});
+        let bytes = writer.finish();
+
+        assert_eq!(get(&bytes, 1), Some(Value::Varint(300)));
+        assert_eq!(get(&bytes, 2), Some(Value::Varint(1)));
+        assert_eq!(get(&bytes, 3), Some(Value::Varint(0)));
+        assert_eq!(get(&bytes, 4), Some(Value::Varint(u64::MAX)));
+        assert_eq!(varint_bytes(u64::MAX).len(), 10);
+        assert_eq!(get(&bytes, 5), Some(Value::Varint(1_700_000_000_000_000)));
+        assert_eq!(get(&bytes, 6), Some(Value::Bytes("héllo".as_bytes())));
+        assert_eq!(get(&bytes, 7), Some(Value::Bytes(&[0, 1, 255][..])));
+        let Some(Value::Bytes(inner)) = get(&bytes, 8) else { panic!("no field 8") };
+        assert_eq!(get(inner, 1), Some(Value::Bytes(&b"space"[..])));
+        let Some(Value::Bytes(deeper)) = get(inner, 2) else { panic!("no field 8.2") };
+        assert_eq!(get(deeper, 1), Some(Value::Varint(7)));
+        assert_eq!(get(&bytes, 9), Some(Value::Bytes(&[][..])));
+        assert_eq!(get(&bytes, 10), None);
+        assert_eq!(Fields::new(&bytes).count(), 9);
+    }
+
+    #[test]
+    fn known_bytes_match_the_public_encoding_guide() {
+        // The guide's examples: field 1 = 150 is 08 96 01; field 2 = "testing" is 12 07 ...
+        let mut writer = Writer::new();
+        writer.varint(1, 150);
+        writer.string(2, "testing");
+        assert_eq!(writer.finish(), b"\x08\x96\x01\x12\x07testing");
+    }
+
+    #[test]
+    fn repeated_fields_come_in_order_and_the_last_one_wins_for_get() {
+        let mut writer = Writer::new();
+        for value in [5, 6, 7] {
+            writer.varint(3, value);
+            writer.string(4, "between");
+        }
+        let bytes = writer.finish();
+        let values: Vec<_> = all(&bytes, 3).collect();
+        assert_eq!(values, [Value::Varint(5), Value::Varint(6), Value::Varint(7)]);
+        assert_eq!(get(&bytes, 3), Some(Value::Varint(7)));
+    }
+
+    #[test]
+    fn unknown_fixed_width_fields_are_skipped() {
+        let mut bytes = Writer::new();
+        bytes.varint(1, 1);
+        let mut bytes = bytes.finish();
+        // Field 2 as fixed64, field 3 as fixed32, then field 4 as a varint.
+        bytes.push(2 << 3 | 1);
+        bytes.extend(42u64.to_le_bytes());
+        bytes.push(3 << 3 | 5);
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend([4 << 3, 99]);
+        assert_eq!(get(&bytes, 2), Some(Value::Fixed64(42)));
+        assert_eq!(get(&bytes, 3), Some(Value::Fixed32(9)));
+        assert_eq!(get(&bytes, 4), Some(Value::Varint(99)));
+        assert_eq!(get(&bytes, 1), Some(Value::Varint(1)));
+    }
+
+    #[test]
+    fn groups_and_bad_wire_types_stop_the_reader() {
+        for wire_type in [3u8, 4, 6, 7] {
+            let bytes = [1 << 3, 1, 2 << 3 | wire_type, 0, 3 << 3, 1];
+            let fields: Vec<_> = Fields::new(&bytes).collect();
+            assert_eq!(fields, [(1, Value::Varint(1))], "wire type {wire_type}");
+            assert_eq!(get(&bytes, 3), None);
+        }
+    }
+
+    #[test]
+    fn field_zero_is_refused() {
+        assert_eq!(Fields::new(&[0x00, 0x01]).next(), None);
+    }
+
+    #[test]
+    fn truncated_input_gives_none_never_a_panic() {
+        let mut writer = Writer::new();
+        writer.varint(1, u64::MAX);
+        writer.string(2, "a string long enough to cut");
+        writer.int64(3, 12);
+        writer.message(4, |inner| inner.bytes(1, &[7; 40]));
+        let whole = writer.finish();
+        for cut in 0..whole.len() {
+            let part = &whole[..cut];
+            // Whatever reads must be a prefix of the whole message's fields.
+            let read: Vec<_> = Fields::new(part).collect();
+            let full: Vec<_> = Fields::new(&whole).collect();
+            assert!(read.len() < full.len(), "cut at {cut}");
+            assert_eq!(read[..], full[..read.len()]);
+            assert_eq!(get(part, 4), None, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_length_past_the_end_gives_none() {
+        // Field 1, length-delimited, claiming 2^63 bytes.
+        let mut bytes = vec![1 << 3 | 2];
+        bytes.extend(varint_bytes(1 << 63));
+        bytes.push(0);
+        assert_eq!(get(&bytes, 1), None);
+    }
+
+    /// A small xorshift generator, so the random inputs are the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut buffer = Vec::with_capacity(64);
+        for _ in 0..20_000 {
+            buffer.clear();
+            let len = rng.next() % 64;
+            for _ in 0..len {
+                buffer.push(rng.next() as u8);
+            }
+            let mut count = 0;
+            for (field, value) in Fields::new(&buffer) {
+                assert!(field >= 1);
+                count += 1;
+                if let Value::Bytes(inner) = value {
+                    // Nested reads must hold up too.
+                    count += Fields::new(inner).count();
+                }
+            }
+            assert!(count <= buffer.len());
+            let _ = get(&buffer, (rng.next() % 20) as u32);
+        }
+    }
 }
