@@ -1328,3 +1328,17 @@ fn the_windows_own_helper_path_refuses_google_chat_and_runs_no_helper() {
     assert!(world.status().is_none() && world.fake.calls().is_empty());
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn the_e2e_scenario_serves_the_same_fixtures_as_these_tests() {
+    // `e2e/scenarios/googlechat-signin-send` runs a copy of this fake in Python beside the real
+    // app, from a copy of these files (the lab ships only the scenario's folder). The copies
+    // must not drift from what the adapter is tested against here.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ours = root.join("crates/chatd/tests/fixtures/googlechat");
+    let theirs = root.join("e2e/scenarios/googlechat-signin-send/fixtures");
+    for name in ["bootstrap.html", "registration.json", "settings.json", "world.json", "topics.AAAAfake01.json", "topics.AAAAfake02.json", "topics.AAAAfakeD1.json"] {
+        let read = |dir: &std::path::Path| std::fs::read(dir.join(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert!(read(&ours) == read(&theirs), "{name} differs between the tests and the e2e scenario");
+    }
+}

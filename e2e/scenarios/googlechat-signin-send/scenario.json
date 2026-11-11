@@ -1,0 +1,12 @@
+{
+  "id": "googlechat-signin-send",
+  "title": "A person adds a Google Chat account, opens a space, sends a message and sees a reply arrive",
+  "platforms": ["windows", "linux", "macos"],
+  "not_applicable": {
+    "android": "Google Chat signs in through the desktop's browser helper, which a phone does not have, so the phone app does not offer Google Chat.",
+    "ios": "Google Chat signs in through the desktop's browser helper, which a phone does not have, so the phone app does not offer Google Chat."
+  },
+  "needs": [],
+  "release": false,
+  "max_still_seconds": 45
+}
