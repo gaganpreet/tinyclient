@@ -1,7 +1,11 @@
 //! Binary protobuf, read and written by hand: varints, tags, length-delimited fields, and unknown
 //! fields skipped. Field numbers come from the specification; every name here is ours.
 //!
-//! Every field we send is a plain int, bool, string, bytes or message (spec §4), so there is no
+//! It is used for the realtime event envelopes, each of which comes base64 inside a channel chunk
+//! (live findings V8). `/api` requests and replies are positional JSON arrays instead (V4,
+//! `arrays.rs`).
+//!
+//! Every field we write is a plain int, bool, string, bytes or message (spec §4), so there is no
 //! zigzag and no fixed-width writer. The reader borrows from the input and never allocates, so a
 //! field we do not ask for costs nothing but a skip. Input is from the network: a bad length, a
 //! varint that runs past ten bytes, or a group stops the reader instead of panicking.

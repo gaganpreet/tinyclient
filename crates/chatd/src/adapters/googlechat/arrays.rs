@@ -1,6 +1,8 @@
-//! Positional JSON arrays, where Google sends them instead of binary protobuf: elided entries,
-//! a leading type tag, and a trailing object for high field numbers. The parsed value is
-//! transient; nothing keeps it, and both the text and the tree it becomes are bounded.
+//! Positional JSON arrays: every `/api` request and reply, and the live channel's chunks, are a
+//! message written as a JSON array in which a field's place is its number. Entries may be
+//! elided, a type tag may come first, and a final JSON object keyed by field number may carry
+//! fields with large numbers. The parsed value is transient; nothing keeps it, and both the text
+//! and the tree it becomes are bounded.
 //!
 //! The rules are in spec §4 and were checked against the web client's traffic (live findings V4):
 //! a reply starts with `)]}'` and a newline, a message's element 0 may be a type tag such as
@@ -132,7 +134,8 @@ fn is_tag(s: &str) -> bool {
     s == "er" || s.starts_with("dfe.")
 }
 
-/// Field `f`, counted from 1, looking in the trailing object when the array is too short.
+/// Field `f`, counted from 1, looking in the final object keyed by field number when the array
+/// has no entry for it.
 ///
 /// An elided or null entry is `None`, as an absent field is.
 pub fn field(v: &Value, f: u32) -> Option<&Value> {
@@ -140,7 +143,7 @@ pub fn field(v: &Value, f: u32) -> Option<&Value> {
     let index = usize::try_from(f).ok()?.checked_sub(1)?;
     let skip = usize::from(items.first().and_then(Value::as_str).is_some_and(is_tag));
     let items = &items[skip..];
-    // A trailing object holds fields by number, for numbers too high to write positionally.
+    // A final JSON object keyed by field number, used for large field numbers, is not a field.
     let (positional, extension) = match items.split_last() {
         Some((Value::Object(map), rest)) => (rest, Some(map)),
         _ => (items, None),
@@ -232,14 +235,14 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_object_holds_high_fields() {
+    fn a_final_object_keyed_by_number_holds_fields_too() {
         let v = read(r#"["dfe.x",1,,{"3":"three","100":[5]}]"#).unwrap();
         assert_eq!(field(&v, 1), Some(&json!(1)));
         assert_eq!(field(&v, 2), None);
         assert_eq!(field(&v, 3), Some(&json!("three")));
         assert_eq!(field(&v, 100), Some(&json!([5])));
         assert_eq!(field(&v, 4), None);
-        // An object alone is all extension.
+        // An object alone holds every field.
         let v = read(r#"[{"1":true}]"#).unwrap();
         assert_eq!(field(&v, 1), Some(&json!(true)));
     }

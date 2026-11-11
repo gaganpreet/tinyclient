@@ -31,7 +31,9 @@ impl Api {
         todo!()
     }
 
-    /// Calls `/api/<method>` with a binary protobuf body and answers with the response body.
+    /// Calls `/api/<method>` and answers with the reply's text. Both are positional JSON arrays
+    /// (live findings V4): the body is the request's JSON text, and the reply starts with `)]}'`
+    /// and a type tag, for `arrays::parse` with `arrays::REPLY`.
     pub fn rpc(&self, _method: &str, _body: Vec<u8>) -> Result<Vec<u8>, CallError> {
         todo!()
     }

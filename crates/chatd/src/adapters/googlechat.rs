@@ -20,7 +20,7 @@ mod ids;
 #[allow(dead_code, reason = "not called until attachments are built")]
 mod media;
 #[allow(dead_code, reason = "not called until the adapter is joined")]
-mod pblite;
+mod arrays;
 #[allow(dead_code, reason = "not called until the adapter is joined")]
 mod people;
 #[allow(dead_code, reason = "not called until the adapter is joined")]

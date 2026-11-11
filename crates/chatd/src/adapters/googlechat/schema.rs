@@ -1,5 +1,6 @@
 //! Our structs for every request and response the adapter uses, decoded through one trait so
-//! each message is read once, whether it came as binary protobuf or as a positional array.
+//! each message is read once, whether it came as binary protobuf (a realtime event envelope) or
+//! as a positional JSON array (an `/api` reply).
 
 use std::borrow::Cow;
 
