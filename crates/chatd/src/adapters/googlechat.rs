@@ -6,8 +6,7 @@
 //! accounts, and it cannot act as a signed-in person without OAuth scopes an organisation has to
 //! grant. What follows comes from our own captures of the web client (the main source) and from a
 //! clean-room protocol specification (facts only, written by people who did not write this code).
-//! The research notes grade each fact: seen in our capture, two clients agree, one client, or
-//! unclear.
+//! A fact not yet seen in our own captures is marked as from the spec.
 //!
 //! Bootstrap: `GET https://chat.google.com/`. The page's `WIZ_global_data` gives the XSRF token
 //! and our numeric account id; its inline data gives the first conversation listing and the

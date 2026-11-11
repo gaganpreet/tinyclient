@@ -159,8 +159,9 @@ impl ConversationRef {
         }
     }
 
-    pub fn is_space(&self) -> bool {
-        matches!(self, ConversationRef::Space(_))
+    /// A direct message, not a space or group.
+    pub fn is_direct(&self) -> bool {
+        matches!(self, ConversationRef::Dm(_))
     }
 
     /// Writes this ref into `body` as the message it is.
@@ -209,7 +210,7 @@ pub struct UserRef {
 }
 
 impl UserRef {
-    /// 1 id, 2 kind (0 human, 1 bot).
+    /// 1 id, 2 kind (1 is a bot).
     pub fn read<'a>(s: &impl Source<'a>) -> Option<UserRef> {
         Some(UserRef { id: text(s, 1)?, bot: s.int(2) == Some(1) })
     }
@@ -299,16 +300,14 @@ pub struct ListingEntry {
     pub ordered_at: Option<i64>,
     /// 4.
     pub read: ReadState,
-    /// 5, else 37.1: a space's name.
+    /// 5 (spec, not captured), else 37.1: a space's name.
     pub name: Option<String>,
     /// 6.1, else 37.2.1: everyone a DM is between, the user included.
     pub direct_with: Vec<UserRef>,
-    /// 20.1, else 37.3.1: the people an unnamed group is named after.
+    /// 20.1 (spec, not captured), else 37.3.1: the people an unnamed group is named after.
     pub naming_users: Vec<UserRef>,
-    /// 20.3, else 37.3.3: the server's name for an unnamed group.
+    /// 20.3 (spec, not captured), else 37.3.3: the server's name for an unnamed group.
     pub generated_name: Option<String>,
-    /// 16.
-    pub avatar_url: Option<String>,
 }
 
 #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
@@ -331,13 +330,13 @@ impl ListingEntry {
             direct_with,
             naming_users: users(naming.as_ref().and_then(|n| n.msg(1))),
             generated_name: naming.as_ref().and_then(|n| text(n, 3)),
-            avatar_url: text(s, 16),
         })
     }
 }
 
 /// One section response of a listing (tag `dfe.w.ws`). Sections carry no items of their own
-/// (LF V12); they echo their filter at field 4 and may carry a page token at field 6.
+/// (LF V12); they echo their filter at field 4 and may say where their next page starts at
+/// field 6.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct Section {
@@ -345,8 +344,8 @@ pub struct Section {
     pub filter: Option<Value>,
     /// 5.
     pub has_more: bool,
-    /// 6.
-    pub page_token: Option<String>,
+    /// 6: where the next page starts, sent back as it came.
+    pub continue_from: Option<String>,
 }
 
 /// A `paginated_world` reply (tag `dfe.w.pw`), or the bootstrap's copy of one (LF V1, V12).
@@ -388,7 +387,7 @@ impl World {
             .map(|section| Section {
                 filter: arrays::field(section.0, 4).cloned(),
                 has_more: section.flag(5),
-                page_token: text(&section, 6),
+                continue_from: text(&section, 6),
             })
             .collect();
         Some(World {
@@ -405,9 +404,9 @@ impl World {
 /// A mention inside a message (annotation field 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mention {
-    /// 1. Absent for `@all`.
+    /// 1. Absent when the mention is not of one person.
     pub user: Option<UserRef>,
-    /// 2: 3 a mention, 4 everyone.
+    /// 2: 3 a mention of one person. Other values come from the spec and are not yet captured.
     pub kind: Option<i64>,
     /// 4.
     pub name: Option<String>,
@@ -417,7 +416,7 @@ pub struct Mention {
 /// (spec §4; LF V16 could not test them).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Annotation {
-    /// 1: 1 link, 6 mention, 8 format, 13 upload, others.
+    /// 1: 1 link, 6 mention, 8 format. Other values come from the spec and are not yet captured.
     pub kind: i64,
     /// 2.
     pub start: i64,
@@ -427,8 +426,8 @@ pub struct Annotation {
     pub mention: Option<Mention>,
     /// 7.7.3: a link's address.
     pub url: Option<String>,
-    /// 8.1: 1 bold, 2 italic, 3 strike, 4 source code, 5 monospace, 7 monospace block, 8
-    /// underline, others.
+    /// 8.1: 1 bold, 2 italic. Values other than 1 and 2 come from the spec and are not yet
+    /// captured.
     pub format: Option<i64>,
 }
 
@@ -872,7 +871,7 @@ pub const OLDER_PAGE: i64 = 30;
 /// and 32 for a space (30 for an older page), include flags `[3,4]` or `[3,1,4]`, 6 = 1000,
 /// 7 = 20, and 11 = 2 on every call. Fields 1 and 3 are not sent. Times are JSON numbers.
 pub fn list_topics(locale: &str, query: &TopicsQuery) -> String {
-    let dm = !query.conversation.is_space();
+    let dm = query.conversation.is_direct();
     let mut body = Body::new();
     match query.before {
         Some(before) => {
@@ -948,10 +947,10 @@ pub enum EventKind {
     Viewed { conversation: Option<ConversationRef>, at: Option<i64> },
     /// 6: a new message (payload 6, its message at 1).
     Posted(Message),
-    /// 7: a message changed (payload 6). Reactions also change a message; that is the
-    /// converter's to tell apart (spec §8.4, [U]).
+    /// 7: a message changed (payload 6). Spec only, not yet captured. Reactions also change a
+    /// message; that is the converter's to tell apart.
     Edited(Message),
-    /// 8: a message was deleted (payload 18, its ref at 1).
+    /// 8: a message was deleted (payload 18, its ref at 1). Spec only, not yet captured.
     Deleted(MessageRef),
     /// 83: the conversation's read state changed (payload 65; seen in LF V22).
     ReadUpdated {
@@ -967,7 +966,9 @@ pub enum EventKind {
 
 pub const KIND_VIEWED: i64 = 3;
 pub const KIND_POSTED: i64 = 6;
+/// Spec only, not yet captured.
 pub const KIND_EDITED: i64 = 7;
+/// Spec only, not yet captured, as is its payload at 18.
 pub const KIND_DELETED: i64 = 8;
 pub const KIND_READ_UPDATED: i64 = 83;
 
@@ -1229,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn a_system_message_is_marked() {
+    fn a_line_from_chat_itself_is_marked() {
         let mut array = message_json("AAAAfake0ab", "Ada Example joined");
         array.as_array_mut().unwrap()[27] = json!(2);
         assert!(Message::read(&ArrayView(&array)).unwrap().system);
@@ -1242,7 +1243,7 @@ mod tests {
         let d = view(r#"[null,null,["BBBBfake02"]]"#);
         let dm = ConversationRef::read(&ArrayView(&d)).unwrap();
         assert_eq!(dm, ConversationRef::Dm(DM.to_owned()));
-        assert!(!dm.is_space());
+        assert!(dm.is_direct());
         assert_eq!(dm.id(), DM);
         for c in [space(), dm] {
             let mut b = Body::new();
@@ -1411,8 +1412,8 @@ mod tests {
         assert_eq!(w.account_rev, Some(Revision { at: T0 - 3, previous: None }));
         assert_eq!(w.sections.len(), 2);
         assert_eq!(w.sections[0].filter, Some(json!([1, 1, 2])));
-        assert_eq!(w.sections[0].page_token.as_deref(), Some("tokenfake01"));
-        assert_eq!(w.sections[1].page_token, None);
+        assert_eq!(w.sections[0].continue_from.as_deref(), Some("tokenfake01"));
+        assert_eq!(w.sections[1].continue_from, None);
         // The entry with no conversation is dropped.
         assert_eq!(w.entries.len(), 4);
         let room = &w.entries[0];
@@ -1678,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn the_request_header_is_the_captured_one_to_the_byte() {
+    fn the_fields_every_call_opens_with_match_our_capture_byte_for_byte() {
         let mut body = Body::new();
         body.msg(1, header("en", Stamp::Zero));
         assert_eq!(body.finish(), format!("[[0,3,1,\"en\",{CAPS}]]"));

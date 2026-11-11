@@ -967,13 +967,13 @@ fn random_u32() -> u32 {
 /// (`0-9`, then `a-z`), one after the other. A browser script writes a number in base 36 that
 /// way, so ours looks like the web client's (our captures replaced the value itself).
 fn zx() -> String {
-    let mut text = base36(random_u32() & 0x7fff_ffff);
-    text.push_str(&base36(random_u32() & 0x7fff_ffff));
+    let mut text = digits_and_letters(random_u32() & 0x7fff_ffff);
+    text.push_str(&digits_and_letters(random_u32() & 0x7fff_ffff));
     text
 }
 
 /// `n` in base 36, lowercase, digits first: 35 is `z`, 36 is `10`.
-fn base36(mut n: u32) -> String {
+fn digits_and_letters(mut n: u32) -> String {
     const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut out = Vec::new();
     loop {
@@ -1784,9 +1784,9 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_buster_is_base_36_with_the_digits_first() {
-        assert_eq!((base36(0), base36(9), base36(10), base36(35), base36(36)), ("0".into(), "9".into(), "a".into(), "z".into(), "10".into()));
-        assert_eq!(base36(0x7fff_ffff), "zik0zj");
+    fn the_cache_buster_is_two_numbers_in_digits_then_letters() {
+        assert_eq!((digits_and_letters(0), digits_and_letters(9), digits_and_letters(10), digits_and_letters(35), digits_and_letters(36)), ("0".into(), "9".into(), "a".into(), "z".into(), "10".into()));
+        assert_eq!(digits_and_letters(0x7fff_ffff), "zik0zj");
         for _ in 0..100 {
             let zx = zx();
             assert!((2..=12).contains(&zx.len()), "{zx}");

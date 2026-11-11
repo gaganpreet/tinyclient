@@ -79,15 +79,14 @@ pub enum Marked {
     Format(Format),
 }
 
-/// Format kinds of spec §9.3 that have a `protocol::Style`.
+/// Format kinds that have a `protocol::Style`. Values other than 1 and 2 come from the spec and
+/// are not yet captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Bold,
     Italic,
     Strike,
-    /// Source code (4) and inline monospace (5).
     Code,
-    /// A monospace block (7).
     CodeBlock,
     Underline,
     ListItem,
@@ -103,7 +102,7 @@ impl Format {
             7 => Format::CodeBlock,
             8 => Format::Underline,
             11 => Format::ListItem,
-            // Hidden text, colours, list containers and search highlights draw as plain text.
+            // Any other value draws as plain text.
             _ => return None,
         })
     }
@@ -121,14 +120,15 @@ impl Format {
     }
 }
 
-/// The message this one quotes (spec §8.5 field 37). Its sub-fields 2 and 13 are disputed [U],
-/// so only the ones both readings agree on are used: the ref, the sender and the text.
+/// The message this one quotes (spec §8.5 field 37): its ref, who wrote it and its text. These
+/// fields come from the spec and are not captured yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Quote {
     pub thread: String,
     pub id: String,
-    pub sender_id: String,
-    pub sender_name: String,
+    /// Who wrote the quoted message: their id, and their name as shown.
+    pub person: String,
+    pub person_name: String,
     pub text: String,
 }
 
@@ -138,6 +138,7 @@ const MENTION: i64 = schema::ANNOTATION_MENTION;
 const FORMAT: i64 = schema::ANNOTATION_FORMAT;
 /// Mention kinds (spec §9.3, mention info field 2).
 const MENTION_USER: i64 = 3;
+/// Spec only, not yet captured.
 const MENTION_EVERYONE: i64 = 4;
 
 /// Reads a message object (spec §8.5). `None` when it has no message id.
@@ -309,12 +310,12 @@ fn quote<'a, S: Source<'a>>(q: &S) -> Option<Quote> {
     let reference = q.msg(1)?;
     let id = reference.str(2).filter(|id| !id.is_empty())?.into_owned();
     let profile = q.msg(5).map(|profile| author(&profile)).unwrap_or_default();
-    let sender_id = q.msg(4).and_then(|user| user.str(1)).map(|id| id.into_owned()).unwrap_or(profile.id);
+    let person = q.msg(4).and_then(|user| user.str(1)).map(|id| id.into_owned()).unwrap_or(profile.id);
     Some(Quote {
         thread: thread_of(&reference).unwrap_or_else(|| id.clone()),
         id,
-        sender_id,
-        sender_name: profile.name,
+        person,
+        person_name: profile.name,
         text: q.str(6).map(|text| text.into_owned()).unwrap_or_default(),
     })
 }
@@ -324,9 +325,9 @@ fn reply_to(account: &AccountKey, quote: &Quote) -> ReplyTo {
     protocol::clip(&mut snippet, SNIPPET_LIMIT);
     ReplyTo {
         id: message_id(&quote.thread, &quote.id),
-        sender: quote.sender_name.clone(),
+        sender: quote.person_name.clone(),
         snippet,
-        person: (!quote.sender_id.is_empty()).then(|| Key::new(account, quote.sender_id.as_str())),
+        person: (!quote.person.is_empty()).then(|| Key::new(account, quote.person.as_str())),
         deleted: false,
     }
 }

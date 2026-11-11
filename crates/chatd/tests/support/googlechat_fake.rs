@@ -1375,9 +1375,8 @@ pub struct WireMessage<'a> {
 }
 
 impl WireMessage<'_> {
-    /// Spec §8.5: 1 message ref (1 parent with the thread ref at 4, 2 id), 2 author, 3 created,
-    /// 4 last updated, 10 text, 13 ordering time, 14 client id, 28 kind (1 user, 2 system). A head
-    /// message's thread id is its own id (V16).
+    /// The fields the fake writes: 1 message ref, 2 author, 3 and 4 times, 10 text, 13 time,
+    /// 14 client id, 28 kind. A head message's thread id is its own id (V16).
     pub fn proto(&self) -> Proto {
         let thread = Proto::new().string(2, self.id).message(3, proto_conversation(self.conversation));
         let reference = Proto::new().message(1, Proto::new().message(4, thread)).string(2, self.id);

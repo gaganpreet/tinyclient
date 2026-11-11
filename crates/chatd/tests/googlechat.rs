@@ -334,7 +334,6 @@ impl World {
         command
             .env("TINYCLIENT_DIR", &dir)
             .env("TINYCLIENT_GOOGLECHAT_API", &fake.base)
-            .env("TINYCLIENT_GOOGLECHAT_MEDIA", &fake.base)
             .env("TINYCLIENT_MEDIA_HOSTS", "127.0.0.1")
             // [proposed] A shorter silence deadline for the long poll (design §5.3 point 8: 60 s).
             // A glue that does not read it still passes, only slower.
