@@ -600,6 +600,7 @@ impl World {
             .env("TINYCLIENT_DISCORD_GATEWAY", format!("{}/?encoding=json&v=9", self.gateway))
             .env("TINYCLIENT_SESSION_DISCORD", json!({"token": TOKEN}).to_string())
             .env_remove("TINYCLIENT_SESSION_SLACK")
+            .env_remove("TINYCLIENT_SESSION_GOOGLECHAT")
             // The fake stands in for the CDN and the media proxy too: nothing here reaches Discord.
             .env("TINYCLIENT_DISCORD_CDN", format!("{}/media", self.api))
             .env("TINYCLIENT_MEDIA_HOSTS", "127.0.0.1")

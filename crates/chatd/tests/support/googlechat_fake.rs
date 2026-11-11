@@ -527,9 +527,15 @@ impl Fake {
         }
     }
 
-    /// `["noop"]` [U]: the spec's form; the capture saw none in ~110 s of busy traffic.
+    /// `["noop"]`: in the capture it opens every long poll after the first (live findings 2).
     pub fn push_noop(&self) {
         self.push(Push::Data(json!(["noop"])));
+    }
+
+    /// A watermark batch, as an idle poll carries every 20 s (live findings 2).
+    pub fn push_watermark(&self) {
+        let watch = self.watch();
+        self.push(Push::Data(watermark(&watch)));
     }
 
     /// Ends the open long poll cleanly (a zero-length chunk); the session stays.
@@ -789,6 +795,10 @@ impl Fake {
                 // [U] V10 has not shown the real body of a lost session.
                 return write_reply(out, &Reply::new(400, "text/html; charset=UTF-8", "Unknown SID")).is_ok();
             }
+            // Every poll after the first of a session opens with a noop (live findings 2, V8).
+            if call.param("AID").is_some_and(|aid| aid != "0") {
+                let _ = feed.send(Push::Data(json!(["noop"])));
+            }
             while let Some(waiting) = channel.queued.pop_front() {
                 let _ = feed.send(waiting);
             }
@@ -968,11 +978,28 @@ fn read_chunked(reader: &mut impl BufRead) -> Option<Vec<u8>> {
 /// The Chat page: `bootstrap.html` with the XSRF token, our account id, and `ds:0` built from
 /// `world.json`, `settings.json` and `registration.json` (made at `created_s`).
 pub fn bootstrap_page(xsrf: &str, created_s: i64) -> String {
-    let registration = fixture("registration.json").replace("{{CREATED_S}}", &created_s.to_string());
-    // [U] How `ds:0` nests its three tagged results is not in the findings; here they sit side by
-    // side in one array, each with its tag first.
-    let ds0 = format!("[{},{},{}]", fixture("world.json").trim(), fixture("settings.json").trim(), registration.trim());
+    let ds0 = ds0(created_s).to_string();
     fixture("bootstrap.html").replace("{{XSRF}}", xsrf).replace("{{ACCOUNT}}", ME).replace("{{DS0}}", &ds0)
+}
+
+/// `ds:0` as live findings 3 (E2) found it: a 7-element array whose element 3 is the page's own
+/// listing request and its `dfe.w.pw` reply, with the registration at the reply's field 10, and
+/// whose element 7 holds the settings second.
+pub fn ds0(created_s: i64) -> Value {
+    let registration: Value = serde_json::from_str(&fixture("registration.json").replace("{{CREATED_S}}", &created_s.to_string())).unwrap();
+    let mut world: Value = serde_json::from_str(&fixture("world.json")).unwrap();
+    let items = world.as_array_mut().unwrap();
+    // The tag is element 0, so field 10 is element 10.
+    items.resize(11, Value::Null);
+    items[10] = registration;
+    let settings: Value = serde_json::from_str(&fixture("settings.json")).unwrap();
+    let request = json!([null, [[30]], null, [4, 2, 5, 6, 7, 3, 8], null, null, null, null, 0]);
+    json!([null, null, [request, world], null, null, null, [null, settings]])
+}
+
+/// A watermark batch on the events watch (live findings 2): what an idle poll carries every 20 s.
+pub fn watermark(watch: &str) -> Value {
+    json!([[[[watch, [null, null, [now_us().to_string()]]]]]])
 }
 
 // Event envelopes: binary protobuf, base64 inside the JSON frame (V8, V22).

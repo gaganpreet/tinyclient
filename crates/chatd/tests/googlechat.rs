@@ -7,8 +7,8 @@
 //! when a test tells it to. Nothing here reaches Google, the keychain or the real support
 //! directory.
 //!
-//! The adapter is not joined yet (step G of the design), so every test that starts chatd is
-//! ignored until then. The tests at the top check the fake itself and run now.
+//! The tests at the top check the fake itself. The rest start chatd against it. Those still
+//! ignored need more than the core adapter does yet, or wait long in real time; each says why.
 //!
 //! What this proves is that the adapter does what its notes say against payloads shaped like our
 //! own capture of the web client. It proves nothing about Google Chat itself.
@@ -18,7 +18,7 @@ mod fake;
 
 use fake::{field, int, Fake, Page as FakePage, Poll, Push, Reply, ADA, BO, DM_ADA, FERNHILL, HANDLE, HIDDEN, INVITED, KEY, LOCALE, ME, ME_NAME, ORCHARD, REGISTRATION};
 use protocol::{
-    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, Key, Link, Message, Network, Page, Request, Response,
+    read_frame, write_frame, AccountKey, Change, ChatStream, Conversation, ConversationKind, Key, Link, Message, Network, Page, Request, Response,
     SendState, SignInInput, SignInStep,
 };
 use serde_json::{json, Value};
@@ -62,25 +62,32 @@ fn the_fake_page_holds_the_tokens_the_listing_and_the_registration() {
     for wanted in [r#""SMqcke":"fakeXSRF0001""#, &format!(r#""S06Grb":"{ME}""#), r#""qwAQke":"DynamiteWebUi""#, "window.WIZ_global_data"] {
         assert!(page.body.contains(wanted), "the page lacks {wanted}");
     }
+    // `ds:0` as live findings 3 (E2) found it: the listing at element 3 after its request, the
+    // registration inside it at field 10, the settings at element 7.
     let data = ds0(&page.body);
-    let tags: Vec<&str> = data.as_array().unwrap().iter().map(|item| item[0].as_str().unwrap()).collect();
-    assert_eq!(tags, ["dfe.w.pw", "dfe.uset.gus", "dfe.cr.rr"]);
+    assert_eq!(data.as_array().unwrap().len(), 7);
+    let world = &data[2][1];
+    assert_eq!(world[0], "dfe.w.pw");
+    assert_eq!(data[6][1][0], "dfe.uset.gus");
 
     // The listing: every conversation, at field 4.
-    let entries = field(&data[0], 4).unwrap().as_array().unwrap();
+    let entries = field(world, 4).unwrap().as_array().unwrap();
     let ids: Vec<String> = entries.iter().map(|entry| fake::conversation_id(field(entry, 1).unwrap()).unwrap()).collect();
     assert_eq!(ids, fake::CONVERSATIONS);
     let unread = |entry: &Value| field(entry, 4).and_then(|state| field(state, 4)).and_then(int);
     assert_eq!(entries.iter().map(unread).collect::<Vec<_>>(), [Some(1), Some(2), Some(0), Some(0), Some(0)]);
 
-    // The registration, in the order V5 gives, made just now and living an hour.
-    let registration = &data[2];
+    // The registration (live findings 3, E1): 1 the id, 2 the record, made just now and living an
+    // hour.
+    let registration = field(world, 10).unwrap();
+    assert_eq!(registration[0], "dfe.cr.rr");
     assert_eq!(field(registration, 1).unwrap(), &json!([REGISTRATION]));
-    assert_eq!(field(registration, 2).unwrap()[0], "/punctual/prod-dynamite-prod-04-us/user-targeted-changes");
-    let created = int(&field(registration, 3).unwrap()[0]).unwrap();
+    let record = field(registration, 2).unwrap();
+    assert_eq!(field(field(record, 2).unwrap(), 2).unwrap(), "/punctual/prod-dynamite-prod-04-us/user-targeted-changes");
+    let created = int(&field(record, 3).unwrap()[0]).unwrap();
     assert!((fake::now_us() / 1_000_000 - created).abs() < 60);
-    assert_eq!(field(registration, 4).unwrap(), &json!([3600]));
-    assert_eq!((field(registration, 5).unwrap(), field(registration, 6).unwrap()), (&json!(HANDLE), &json!(KEY)));
+    assert_eq!(field(record, 4).unwrap(), &json!([3600]));
+    assert_eq!((field(record, 5).unwrap(), field(record, 6).unwrap()), (&json!(HANDLE), &json!(KEY)));
 
     // Each page load is a new token.
     let again = fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "");
@@ -215,13 +222,15 @@ fn the_fake_channel_hands_out_a_session_and_frames_what_it_pushes() {
     fake.end_poll();
     assert!(poll.next().is_none());
     fake.push_noop();
+    // A poll after the first opens with a noop (live findings 2), then what waited for it.
     let mut again = Poll::open(&fake.base, &target(5), &[]);
     assert_eq!(again.next().unwrap(), json!([[6, ["noop"]]]));
+    assert_eq!(again.next().unwrap(), json!([[7, ["noop"]]]));
 
     // A lost session: the poll ends, and the next one with that SID is refused.
     fake.lose_session();
     assert!(again.next().is_none());
-    assert_eq!(Poll::open(&fake.base, &target(6), &[]).status, 400);
+    assert_eq!(Poll::open(&fake.base, &target(7), &[]).status, 400);
     assert_eq!((fake.polls().len(), fake.inits().len(), fake.choose_servers().len()), (3, 1, 2));
     let first = &fake.polls()[0];
     assert_eq!((first.param("RID").as_deref(), first.param("SID").as_deref()), (Some("rpc"), Some("fakeS001")));
@@ -382,6 +391,28 @@ impl World {
         }
     }
 
+    /// Where a `Wait` for what changes next starts.
+    fn seq(&self) -> u64 {
+        match self.ask(Request::Status) {
+            Response::Status { seq, .. } => seq,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Waits for a change `find` picks out, from `since`. A sign-in's last step comes this way:
+    /// asking `SignInBegin` again after it ended begins a new one.
+    fn changed<T>(&self, mut since: u64, what: &str, mut find: impl FnMut(&Change) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < deadline, "no change: {what}; chatd said:\n{}", self.stderr());
+            let Response::Changes { seq, changes, .. } = self.ask(Request::Wait { since }) else { panic!("no changes") };
+            since = seq;
+            if let Some(found) = changes.iter().find_map(&mut find) {
+                return found;
+            }
+        }
+    }
+
     fn conversation(&self, conversation: &Key) -> Option<Conversation> {
         match self.ask(Request::Conversation { conversation: conversation.clone() }) {
             Response::Conversation { conversation } => Some(conversation),
@@ -457,7 +488,6 @@ fn is_client_id(id: &str) -> bool {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn connecting_lists_the_conversations_from_the_page_and_opens_one_long_poll() {
     let world = World::start();
     world.ready();
@@ -522,7 +552,6 @@ fn connecting_lists_the_conversations_from_the_page_and_opens_one_long_poll() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn every_rpc_counts_up_carries_the_token_and_the_header_and_names_its_conversation() {
     let world = World::start();
     world.ready();
@@ -552,10 +581,14 @@ fn every_rpc_counts_up_carries_the_token_and_the_header_and_names_its_conversati
         let header = call.request_header().unwrap_or_else(|| panic!("{method} has no request header"));
         assert_eq!((field(&header, 2).and_then(int), field(&header, 3).and_then(int), field(&header, 4)), (Some(3), Some(1), Some(&json!(LOCALE))), "{method}");
         assert_eq!(field(&header, 5).and_then(Value::as_array).map(Vec::len), Some(78), "{method}: the capability array");
-        let trace = field(&header, 1).and_then(int).unwrap_or(0);
+        // A write's trace id is 18 to 20 digits, written as text since 20 digits pass i64.
+        let trace = field(&header, 1).cloned().unwrap_or(Value::Null);
         match method {
-            "create_topic" | "mark_group_readstate" => assert!(trace > 0, "{method} has no trace id"),
-            _ => assert_eq!(trace, 0, "{method} has a trace id"),
+            "create_topic" | "mark_group_readstate" => assert!(
+                trace.as_str().is_some_and(|id| (18..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0')),
+                "{method} has no trace id: {trace}"
+            ),
+            _ => assert_eq!(int(&trace), Some(0), "{method} has a trace id"),
         }
         // `x-goog-chat-space-id` only on calls about one conversation, and it names that one.
         match call.conversation() {
@@ -566,7 +599,6 @@ fn every_rpc_counts_up_carries_the_token_and_the_header_and_names_its_conversati
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn opening_a_conversation_asks_one_page_and_shows_it_oldest_first_without_system_lines() {
     let world = World::start();
     world.ready();
@@ -598,7 +630,6 @@ fn opening_a_conversation_asks_one_page_and_shows_it_oldest_first_without_system
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_send_goes_as_create_topic_and_its_echo_on_the_stream_is_not_a_second_message() {
     let world = World::start();
     world.ready();
@@ -630,7 +661,6 @@ fn a_send_goes_as_create_topic_and_its_echo_on_the_stream_is_not_a_second_messag
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn marking_read_sends_one_mark_group_readstate_with_the_messages_time() {
     let world = World::start();
     world.ready();
@@ -651,7 +681,6 @@ fn marking_read_sends_one_mark_group_readstate_with_the_messages_time() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_pushed_message_appears_with_no_request_and_a_read_elsewhere_clears_the_count() {
     let world = World::start();
     world.ready();
@@ -670,16 +699,16 @@ fn a_pushed_message_appears_with_no_request_and_a_read_elsewhere_clears_the_coun
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn idle_is_one_open_poll_and_nothing_else() {
     let world = World::start();
     world.ready();
     world.settled(Duration::from_secs(3));
     let (rpcs, chosen, inits, polls) = (world.fake.rpcs().len(), world.fake.choose_servers().len(), world.fake.inits().len(), world.fake.polls().len());
 
-    // Noops now and then, as a server keeps an idle stream alive [U]. Nothing goes out.
+    // Watermark batches, as a server keeps an idle stream alive (live findings 2: one every
+    // 20 s; here every second). Nothing goes out.
     for _ in 0..15 {
-        world.fake.push_noop();
+        world.fake.push_watermark();
         sleep(Duration::from_secs(1));
         assert!(world.fake.open_polls() <= 1, "two long polls at once");
     }
@@ -687,13 +716,12 @@ fn idle_is_one_open_poll_and_nothing_else() {
     assert!(world.fake.rpc("heartbeat").is_empty(), "a heartbeat was sent");
     assert!(world.fake.forwards().is_empty(), "a forward POST was sent while idle");
     assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len()), (chosen, inits));
-    // The noops keep the one poll open: no new GET for each one.
+    // The batches keep the one poll open: no new GET for each one.
     assert_eq!(world.fake.polls().len(), polls, "the poll was opened again while data was flowing");
     assert_eq!(world.status().unwrap().link, Link::Connected);
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn silence_ends_the_poll_and_a_new_one_carries_the_same_sid_and_aid() {
     let world = World::start();
     world.ready();
@@ -716,7 +744,6 @@ fn silence_ends_the_poll_and_a_new_one_carries_the_same_sid_and_aid() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing_once() {
     let world = World::start();
     world.ready();
@@ -731,11 +758,12 @@ fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing
     let current = world.fake.polls().last().unwrap().clone();
     assert_eq!((current.param("SID").as_deref(), current.param("gsessionid").as_deref()), (Some("fakeS002"), Some("fakeGSESSION0002")));
 
-    // Gap repair (design §5.6): one listing refresh with one section of 30.
+    // Gap repair (design §5.6): one listing refresh, in the browser's four-section form (live
+    // findings 3, D1), each section a page of 30.
     let refresh = world.until("the listing refresh", || world.fake.rpc("paginated_world").pop());
     let sections = refresh.field(2).and_then(|sections| sections.as_array().cloned()).unwrap_or_default();
-    assert_eq!(sections.len(), 1);
-    assert_eq!(field(&sections[0], 1).and_then(int), Some(30));
+    assert_eq!(sections.len(), 4);
+    assert!(sections.iter().all(|section| field(section, 1).and_then(int) == Some(30)));
     world.settled(Duration::from_secs(2));
     assert_eq!(world.fake.rpc("paginated_world").len(), 1);
     assert_eq!(world.status().unwrap().link, Link::Connected);
@@ -746,7 +774,6 @@ fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_refused_choose_server_loads_the_page_once_for_a_fresh_registration() {
     let world = World::start();
     world.ready();
@@ -768,7 +795,6 @@ fn a_refused_choose_server_loads_the_page_once_for_a_fresh_registration() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn an_er_reply_fails_the_send_in_words_and_is_not_tried_again() {
     let world = World::start();
     world.ready();
@@ -788,7 +814,6 @@ fn an_er_reply_fails_the_send_in_words_and_is_not_tried_again() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_sign_in_page_expires_the_account_and_a_challenge_asks_for_the_browser() {
     let signed_out = Fake::start();
     signed_out.set_page(FakePage::SignIn);
@@ -809,7 +834,6 @@ fn a_sign_in_page_expires_the_account_and_a_challenge_asks_for_the_browser() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_429_is_waited_out_once_and_a_second_is_given_up() {
     let world = World::start();
     world.ready();
@@ -834,7 +858,6 @@ fn a_429_is_waited_out_once_and_a_second_is_given_up() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn rotated_cookies_are_saved_and_sent_and_a_cleared_one_is_dropped() {
     let fake = Fake::start();
     fake.set_cookie_once("/", &["__Secure-3PSIDTS=fake3PSIDTS0002; Domain=.google.com; Path=/; Secure; HttpOnly"]);
@@ -868,7 +891,6 @@ fn rotated_cookies_are_saved_and_sent_and_a_cleared_one_is_dropped() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn a_split_frame_reads_whole_and_an_oversized_one_restarts_the_channel() {
     let world = World::start();
     world.ready();
@@ -884,7 +906,6 @@ fn a_split_frame_reads_whole_and_an_oversized_one_restarts_the_channel() {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn nothing_secret_reaches_the_log() {
     let world = World::with(Some(fake::session_json(agent())), &[("TINYCLIENT_TEST_LOG", "1")]);
     world.ready();
@@ -929,7 +950,6 @@ fn stand_in_helper(dir: &std::path::Path) -> PathBuf {
 }
 
 #[test]
-#[ignore = "needs the adapter glue"]
 fn signing_in_runs_the_helper_reads_the_page_and_keeps_the_account_and_a_closed_window_keeps_nothing() {
     let scratch = std::env::temp_dir().join(format!("tinyclient-gchat-login-{}", std::process::id()));
     let helper = stand_in_helper(&scratch);
@@ -940,12 +960,16 @@ fn signing_in_runs_the_helper_reads_the_page_and_keeps_the_account_and_a_closed_
     std::fs::write(scratch.join("code"), "1").unwrap();
     let world = World::with(None, &vars);
     let begin = |world: &World| {
-        if matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }) {
-            world.sign_in(Some(SignInInput::OpenBrowser));
-        }
+        assert!(matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }));
+        let seq = world.seq();
+        world.sign_in(Some(SignInInput::OpenBrowser));
+        seq
     };
-    begin(&world);
-    world.until("the sign-in to fail", || matches!(world.sign_in(None), SignInStep::Failed { .. }).then_some(()));
+    let seq = begin(&world);
+    world.changed(seq, "the sign-in to fail", |change| match change {
+        Change::SignIn { network: Network::GoogleChat, step: SignInStep::Failed { .. } } => Some(()),
+        _ => None,
+    });
     assert_eq!(std::fs::read_to_string(scratch.join("args")).unwrap().trim(), "googlechat");
     assert!(world.saved().is_none() && world.status().is_none(), "a closed window kept something");
     assert!(world.fake.calls().is_empty(), "Google was asked although nobody signed in");
@@ -954,18 +978,19 @@ fn signing_in_runs_the_helper_reads_the_page_and_keeps_the_account_and_a_closed_
     // Signed in: the helper's cookies open the page, the page says who I am, and that is kept.
     std::fs::write(scratch.join("code"), "0").unwrap();
     let world = World::with(None, &vars);
-    begin(&world);
-    let done = world.until("the sign-in to finish", || match world.sign_in(None) {
-        SignInStep::Done { account } => Some(account),
-        SignInStep::Failed { reason } => panic!("sign-in failed: {reason}\n{}", world.stderr()),
+    let seq = begin(&world);
+    let done = world.changed(seq, "the sign-in to finish", |change| match change {
+        Change::SignIn { network: Network::GoogleChat, step: SignInStep::Done { account } } => Some(account.clone()),
+        Change::SignIn { network: Network::GoogleChat, step: SignInStep::Failed { reason } } => panic!("sign-in failed: {reason}\n{}", world.stderr()),
         _ => None,
     });
     assert_eq!(done, Some(account()));
     assert!(!world.fake.bootstraps().is_empty(), "the page was not read");
-    let saved = world.until("the session to be saved", || world.saved());
-    let first = &saved["accounts"][0];
-    assert_eq!((first["id"].as_str(), first["locale"].as_str(), first["user_agent"].as_str()), (Some(ME), Some(LOCALE), Some(agent())));
-    assert_eq!(first["cookies"]["SID"], "fakeSIDcookie0001");
     world.until("the account to connect", || world.status().filter(|status| status.link == Link::Connected));
+    // A scratch directory keeps no session in the keychain, so what was kept shows in what the
+    // account then sends: the helper's cookies, its browser and its language.
+    let page = world.fake.bootstraps().last().unwrap().clone();
+    assert!(page.header("cookie").is_some_and(|cookies| cookies.contains("SID=fakeSIDcookie0001")));
+    assert_eq!((page.header("user-agent"), page.header("accept-language")), (Some(agent()), Some(LOCALE)));
     let _ = std::fs::remove_dir_all(&scratch);
 }

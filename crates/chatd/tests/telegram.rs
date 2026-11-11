@@ -103,6 +103,7 @@ impl World {
             .env_remove("TINYCLIENT_SESSION_DISCORD")
             .env_remove("TINYCLIENT_SESSION_SLACK")
             .env_remove("TINYCLIENT_SESSION_TELEGRAM")
+            .env_remove("TINYCLIENT_SESSION_GOOGLECHAT")
             .env_remove("TINYCLIENT_TELEGRAM_MANY")
             .stderr(Stdio::from(log));
         for (name, value) in env {

@@ -65,6 +65,7 @@ impl World {
             .env_remove("TINYCLIENT_SESSION_TEAMS")
             .env_remove("TINYCLIENT_SESSION_SIGNAL")
             .env_remove("TINYCLIENT_SESSION_MESSAGES")
+            .env_remove("TINYCLIENT_SESSION_GOOGLECHAT")
             .stderr(Stdio::from(log));
         if let Some(session) = session {
             command.env("TINYCLIENT_SESSION_MESSAGES", session);

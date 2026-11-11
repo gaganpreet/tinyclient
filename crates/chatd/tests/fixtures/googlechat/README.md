@@ -22,7 +22,7 @@ which came from a real account. Every person, space, id, time, token and cookie 
 | `bootstrap.html` | `GET /` signed in, trimmed to one `WIZ_global_data` (`SMqcke`, `S06Grb`, `qwAQke`, `cfb2h`, `WZsZ1e`, `FdrFJe`) and two `AF_initDataCallback` blocks. The fake fills `{{XSRF}}`, `{{ACCOUNT}}` and `{{DS0}}` | V1 |
 | `world.json` | The `dfe.w.pw` listing inside `ds:0` (and the `paginated_world` reply): field 1 one `dfe.w.ws` section, 2 a token, 3 the user revision, 4 the flat list of entries. Entry: 1 conversation ref, 2 revision, 3 sort time, 4 read state (2 last read, 4 unread, 9 hidden at, 16 membership, 22 role), 5 name, 6 DM members, 20 naming users | V12, spec §6.1-6.2 |
 | `settings.json` | `dfe.uset.gus`, empty: the adapter does not read it | V1 |
-| `registration.json` | `dfe.cr.rr`: 1 `[uuid]`, 2 `[path, topics]`, 3 `[created s, ns]` (the fake writes the time the page is made in place of `{{CREATED_S}}`), 4 `[3600]`, 5 the 32-hex handle, 6 the key | V5 |
+| `registration.json` | `dfe.cr.rr`: 1 `[uuid]`, 2 the registration: 2.2 `[null, path, [topics]]`, 2.3 `[created s, ns]` as numbers (the fake writes the time the page is made in place of `{{CREATED_S}}`), 2.4 `[3600]`, 2.5 the 32-hex handle, 2.6 the key; 3 = 1. In the page it sits at field 10 of the `dfe.w.pw` listing | V5, live findings 3 E1 |
 | `topics.AAAAfake01.json` | `list_topics` reply (`dfe.t.lt`) for Fernhill: threads oldest first, one a system message (field 28 = 2) | V13a, spec §8.5 |
 | `topics.AAAAfake02.json` | the same for Orchard Notes, the last two unread | V13a |
 | `topics.AAAAfakeD1.json` | the same for the direct message with Ada | V13a |
@@ -34,6 +34,9 @@ because it depends on the request: the `create_topic`, `mark_group_readstate` an
 replies, the channel's frames, and the binary event envelopes (base64 inside the frame, payloads at
 field 8 with the kind at payload field 12, V8 and V22).
 
-Where the capture did not show a shape, the fake's choice is marked `[U]` in its source: how
-`ds:0` nests its three results, the body of a lost session (400 `Unknown SID`), a refused
-chooseServer, a 429, and the `["noop"]` frame.
+`ds:0` nests as live findings 3 (E2) found it: element 3 is the page's own listing request and
+its `dfe.w.pw` reply, whose field 10 is `dfe.cr.rr`; `dfe.uset.gus` is element 7's second entry.
+
+Where the capture did not show a shape, the fake's choice is marked `[U]` in its source: the body of a lost session (400 `Unknown SID`), a refused
+chooseServer and a 429. As live findings 2 found, `["noop"]` is the first frame of every long poll
+after the first, and an idle poll carries a watermark batch every 20 s.

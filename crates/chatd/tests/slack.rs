@@ -696,6 +696,7 @@ impl World {
             // The fake also stands in for Slack's file hosts.
             .env("TINYCLIENT_MEDIA_HOSTS", "127.0.0.1")
             .env_remove("TINYCLIENT_SESSION_DISCORD")
+            .env_remove("TINYCLIENT_SESSION_GOOGLECHAT")
             .stderr(log)
             .spawn()
             .unwrap();
