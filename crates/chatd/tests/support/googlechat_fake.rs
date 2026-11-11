@@ -183,7 +183,7 @@ impl Call {
         field(&self.json(), n).cloned()
     }
 
-    /// The common common header: field 1 on `paginated_world`, `heartbeat` and
+    /// The header every call carries: field 1 on `paginated_world`, `heartbeat` and
     /// `list_unsent_messages`, field 100 on the rest (live findings V3).
     pub fn common_fields(&self) -> Option<Value> {
         match self.rpc()? {
@@ -442,6 +442,8 @@ pub struct Fake {
     set_cookies: Mutex<Vec<(String, Vec<String>)>>,
     /// chooseServer refusals still to give.
     refuse_choose: Mutex<u32>,
+    /// Page loads still to answer with a 429, and the Retry-After each carries.
+    limit_pages: Mutex<(u32, u32)>,
     /// Push our own sends back on the stream, as Google does (V16).
     pub echo: AtomicBool,
     channel: Mutex<Channel>,
@@ -468,6 +470,7 @@ impl Fake {
             scripted: Mutex::default(),
             set_cookies: Mutex::default(),
             refuse_choose: Mutex::new(0),
+            limit_pages: Mutex::new((0, 0)),
             echo: AtomicBool::new(true),
             channel: Mutex::default(),
             open_polls: AtomicU32::new(0),
@@ -596,6 +599,16 @@ impl Fake {
     pub fn set_cookie_once(&self, prefix: &str, lines: &[&str]) {
         let lines = lines.iter().map(|line| line.to_string()).collect();
         self.set_cookies.lock().unwrap().push((prefix.to_owned(), lines));
+    }
+
+    /// Drops every reply still queued for `method` by `script`.
+    pub fn unscript(&self, method: &str) {
+        self.scripted.lock().unwrap().remove(method);
+    }
+
+    /// The next `n` page loads (`GET /`) are answered 429 with this Retry-After.
+    pub fn limit_pages(&self, n: u32, retry_after_s: u32) {
+        *self.limit_pages.lock().unwrap() = (n, retry_after_s);
     }
 
     /// The next `n` chooseServer calls are refused.
@@ -736,6 +749,13 @@ impl Fake {
     /// browser to accounts.google.com; the fake serves the sign-in page in place, which is what
     /// the adapter reads at the end of the redirect.
     fn bootstrap(&self, call: &Call) -> Reply {
+        {
+            let mut limited = self.limit_pages.lock().unwrap();
+            if limited.0 > 0 {
+                limited.0 -= 1;
+                return Reply::too_many(limited.1);
+            }
+        }
         let page = *self.page.lock().unwrap();
         let html = |text: String| Reply::new(200, "text/html; charset=utf-8", text);
         if page == Page::Challenge {

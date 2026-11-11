@@ -138,9 +138,10 @@ pub fn name_direct(ctx: &Context, conversation_id: &str, name: &str) -> rusqlite
     ctx.conversation(&row)
 }
 
-/// One one-section `paginated_world` call.
+/// One one-section `paginated_world` call. Only the socket thread lists, so a 429 is not waited
+/// out here: the adapter counts it with the connect's others (rule 7).
 fn fetch(api: &Api, me: &str) -> Result<World, CallError> {
-    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), false))?;
+    let text = api.rpc_once(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), false))?;
     let value = arrays::reply(&text).map_err(refused)?;
     World::read(&value, me).ok_or_else(|| CallError::Dropped("Google Chat's conversation list could not be read".into()))
 }

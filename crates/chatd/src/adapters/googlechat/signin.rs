@@ -18,8 +18,9 @@ use protocol::{AccountKey, Change, Network, SignInInput, SignInStep};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub type Adopt = Box<dyn Fn(&str) -> Result<Vec<AccountKey>, String> + Send + Sync>;
 
@@ -39,6 +40,16 @@ struct Flow {
     running: AtomicBool,
     ended: AtomicBool,
     cancelled: AtomicBool,
+    /// Wakes the worker blocked on the helper when the sheet is cancelled.
+    wake: Mutex<Option<Sender<Woke>>>,
+}
+
+/// What ends the worker's wait for the helper.
+enum Woke {
+    /// The helper closed its output: it printed what it had and is ending.
+    Printed(std::io::Result<Vec<u8>>),
+    /// The sheet was cancelled.
+    Cancelled,
 }
 
 static FLOW: Mutex<Option<Arc<Flow>>> = Mutex::new(None);
@@ -61,7 +72,7 @@ pub fn step(hub: &Arc<Hub>, input: Option<SignInInput>, adopt: Adopt) -> Result<
         None => {
             let flow = Arc::new(Flow {
                 hub: hub.clone(), step: Mutex::new(browser(false)), running: AtomicBool::new(false),
-                ended: AtomicBool::new(false), cancelled: AtomicBool::new(false),
+                ended: AtomicBool::new(false), cancelled: AtomicBool::new(false), wake: Mutex::default(),
             });
             *held = Some(flow.clone());
             flow
@@ -88,18 +99,25 @@ pub fn step(hub: &Arc<Hub>, input: Option<SignInInput>, adopt: Adopt) -> Result<
     Ok(shown)
 }
 
-/// Stops the sign-in: the helper is killed within a tenth of a second, which closes the browser
+/// Stops the sign-in: the worker wakes at once and kills the helper, which closes the browser
 /// and deletes its profile, and nothing it found is kept.
 pub fn cancel() {
     if let Some(flow) = current().take() {
         flow.cancelled.store(true, Ordering::Release);
         flow.ended.store(true, Ordering::Release);
+        if let Some(wake) = flow.wake().take() {
+            let _ = wake.send(Woke::Cancelled);
+        }
     }
 }
 
 impl Flow {
     fn step(&self) -> MutexGuard<'_, SignInStep> {
         self.step.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wake(&self) -> MutexGuard<'_, Option<Sender<Woke>>> {
+        self.wake.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn show(&self, step: SignInStep) {
@@ -128,32 +146,30 @@ impl Flow {
         protocol::log_policy::share_session(&mut command);
         protocol::launch::no_console(&mut command).arg("googlechat")
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+        // One wait, woken by whichever comes first: the helper closing its output (it prints its
+        // result and exits; the browser it starts writes nowhere), a cancel, or the guard.
+        let (wake, woken) = mpsc::channel();
+        *self.wake() = Some(wake.clone());
         let mut child = command.spawn().map_err(|_| "Could not open the Google sign-in browser. Reinstall tinyclient and try again.")?;
         let stdout = child.stdout.take().ok_or("Could not read the Google sign-in result.")?;
         // Drain while it runs: a full cookie set can be more than a pipe holds.
         let reader = std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            stdout.take(MOST).read_to_end(&mut bytes).map(|_| bytes)
+            let _ = wake.send(Woke::Printed(stdout.take(MOST).read_to_end(&mut bytes).map(|_| bytes)));
         });
-        let started = Instant::now();
-        let status = loop {
-            if self.cancelled.load(Ordering::Acquire) || started.elapsed() > GUARD {
+        // A cancel that came before the wake was in place is seen here.
+        let woke = if self.cancelled.load(Ordering::Acquire) { Ok(Woke::Cancelled) } else { woken.recv_timeout(GUARD) };
+        self.wake().take();
+        let printed = match woke {
+            Ok(Woke::Printed(printed)) => printed,
+            Ok(Woke::Cancelled) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
                 let _ = child.kill(); let _ = child.wait(); let _ = reader.join();
                 return Err("Google sign-in was cancelled or timed out. Try again.".into());
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                // The sheet's cancel must stop the browser promptly; there is nothing to block on
-                // but the child, and this runs only while the user is signing in.
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => {
-                    let _ = child.kill(); let _ = child.wait(); let _ = reader.join();
-                    return Err("The Google sign-in browser stopped unexpectedly.".into());
-                }
-            }
         };
-        let bytes = reader.join().map_err(|_| "Could not read the Google sign-in result.")?
-            .map_err(|_| "Could not read the Google sign-in result.")?;
+        let _ = reader.join();
+        let status = child.wait().map_err(|_| "The Google sign-in browser stopped unexpectedly.")?;
+        let bytes = printed.map_err(|_| "Could not read the Google sign-in result.")?;
         if !status.success() {
             return Err(ended(status.code()).into());
         }

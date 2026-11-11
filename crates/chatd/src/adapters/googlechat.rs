@@ -69,7 +69,7 @@ use protocol::{Capabilities, Link, Message};
 use schema::{ArrayView, ConversationRef, Event, EventKind, Source};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use sync::Cursor;
@@ -85,8 +85,8 @@ const SEND_HEARTBEAT: bool = false;
 /// What a command answers, with no call made, once Google Chat signed the account out.
 const SIGN_IN_AGAIN: &str = "Google Chat needs you to sign in again.";
 
-/// What the account says after Google limited the reconnect twice. It goes at the next connect
-/// that works.
+/// What the account says once the socket thread met a second 429 since the last connect that
+/// worked (at a connect or in the reconnect ladder). It goes at the next connect that works.
 const SLOWED: &str = "Google Chat asked tinyclient to slow down. It will try again in a while.";
 
 /// After the live session is lost, the next attempt waits this long, doubling each time it
@@ -159,7 +159,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         ctx,
         watches: WatchIds::default(),
         held: Mutex::default(),
-        closed: Mutex::default(),
+        limits: AtomicU32::new(0),
         warmed: AtomicBool::new(false),
     });
     // Every wait inside a call (a 429's, the channel's retry) ends when the adapter stops.
@@ -186,10 +186,10 @@ struct Live {
     name: String,
     watches: WatchIds,
     held: Mutex<Held>,
-    /// Set by whichever thread first sees Google sign the account out or ask for a browser:
-    /// from then on no call goes to Google from either thread (rules 8 and 9) until a connect
-    /// works again.
-    closed: Mutex<Option<Closed>>,
+    /// The 429s the socket thread met since the last connect that worked, at a connect or in the
+    /// reconnect ladder: the first is waited out and tried once more; from the second the account
+    /// says so (rule 7).
+    limits: AtomicU32,
     /// The unread conversations were warmed: once per adapter run, never on a reconnect (rule 6).
     warmed: AtomicBool,
 }
@@ -257,30 +257,44 @@ impl Live {
         self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Why no call may go to Google now, if one may not.
+    /// Why no call may go to Google now, if one may not. The `Api` holds it, so both threads and
+    /// every channel session check the same thing before each request (rules 8 and 9).
     fn closed(&self) -> Option<Closed> {
-        self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        match self.api.closed()? {
+            CallError::SignedOut(why) => Some(Closed::SignedOut(why)),
+            CallError::NeedsAttention(why) => Some(Closed::Attention(why)),
+            _ => None,
+        }
     }
 
-    /// Notes a lost sign-in or a challenge, whichever thread met it, so neither calls again. The
-    /// first reason stays. True when `err` was one of them.
+    /// Notes a lost sign-in or a challenge, whichever thread met it: from then on no request
+    /// leaves for Google from either thread until the account is signed in again or tinyclient
+    /// restarts. The first reason stays. True when `err` was one of them.
     fn close(&self, err: &CallError) -> bool {
-        let closed = match err {
-            CallError::SignedOut(why) => Closed::SignedOut(why.clone()),
-            CallError::NeedsAttention(why) => {
-                self.ctx.attention(why);
-                Closed::Attention(why.clone())
-            }
+        match err {
+            CallError::SignedOut(_) => {}
+            CallError::NeedsAttention(why) => self.ctx.attention(why),
             _ => return false,
-        };
-        self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(closed);
+        }
+        self.api.close(err);
         true
     }
 
-    /// A connect worked: calls may go again, and nothing is asked of the user any more.
+    /// A connect worked: the count of 429s starts again, and nothing is asked of the user any
+    /// more.
     fn reopen(&self) {
-        *self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.limits.store(0, Ordering::SeqCst);
         self.ctx.attention("");
+    }
+
+    /// Counts one 429 the socket thread met. From the second since the last connect that worked,
+    /// the account says so. Answers the count.
+    fn limited(&self) -> u32 {
+        let count = self.limits.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if count >= 2 {
+            self.ctx.attention(SLOWED);
+        }
+        count
     }
 
     /// What the socket thread does once the account is closed: a lost sign-in ends the adapter's
@@ -335,9 +349,12 @@ impl Live {
         // Text only for now: files are a later stage.
         ctx.capabilities(Capabilities { max_file_bytes: 0, ..Capabilities::default() });
         match sync::listing(&self.api, ctx, boot.world.as_deref()) {
-            Ok(listed) => {
-                self.warm(&listed.unread);
+            Ok(mut listed) => {
+                // The cursors are held before a warm can reach the command thread, so its first
+                // page carries them.
+                let unread = std::mem::take(&mut listed.unread);
                 self.take_listing(listed);
+                self.warm(&unread);
             }
             Err(err) => return self.failure(err),
         }
@@ -396,13 +413,13 @@ impl Live {
     /// the stream from `resume`; when it cannot (nothing to resume from, or a new registration),
     /// the gap is repaired at once. Answers the session and whether it was repaired.
     ///
-    /// A 429 is waited out in full (its Retry-After) and the session tried once more; a second
-    /// one is said on the account and the ladder ends, so the next try is `keep_connected`'s own,
-    /// after its backoff (rule 7).
+    /// A 429 is waited out in full (its Retry-After) and the session tried once more. No call on
+    /// the way waits out a 429 of its own (`Api::rpc_once`), so every one is counted here. A
+    /// second one is said on the account, its Retry-After is waited out too, and the ladder ends,
+    /// so the next try is `keep_connected`'s own, after its backoff (rule 7).
     fn restart(&self, registration: &mut Registration, resume: Option<Resume>) -> Result<(Channel, bool), Failure> {
         let ctx = &self.ctx;
         let mut wait = RESTART_FIRST;
-        let mut limited = false;
         loop {
             if ctx.stopped() {
                 return Err(Failure::Dropped("stopped".to_owned()));
@@ -424,9 +441,12 @@ impl Live {
                 }
                 Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return Err(self.failure(err)),
                 Err(CallError::Limited { retry_after }) => {
-                    if std::mem::replace(&mut limited, true) {
+                    if self.limited() >= 2 {
                         self.save_cookies();
-                        ctx.attention(SLOWED);
+                        ctx.link(Link::Offline);
+                        if ctx.pause(retry_after) {
+                            return Err(Failure::Dropped("stopped".to_owned()));
+                        }
                         return Err(Failure::Dropped("Google Chat limited the reconnect twice".to_owned()));
                     }
                     retry_after.max(wait)
@@ -558,7 +578,10 @@ impl Live {
                 Failure::SignedOut(why)
             }
             CallError::NeedsAttention(why) => self.attention(&why),
+            // At a connect (the page, the listing, chooseServer): counted as in the ladder, and
+            // waited out before `keep_connected` may try again.
             CallError::Limited { retry_after } => {
+                self.limited();
                 if self.ctx.pause(retry_after) {
                     return Failure::Dropped("stopped".to_owned());
                 }
@@ -911,17 +934,21 @@ mod tests {
     /// A `Live` for Ada Example on an address nothing answers, its adapter (dropping it stops the
     /// run) and its command inbox.
     fn live() -> (crate::adapters::Adapter, Live, Receiver<Command>) {
+        live_at("http://127.0.0.1:9")
+    }
+
+    fn live_at(base: &str) -> (crate::adapters::Adapter, Live, Receiver<Command>) {
         let hub = Arc::new(crate::hub::Hub::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
         let account = protocol::AccountKey { network: protocol::Network::GoogleChat, account: "1000000001".into() };
         let (adapter, ctx, inbox) = crate::adapters::local(account, hub);
         let saved = session::parse(SESSION).unwrap();
         let live = Live {
-            api: Api::new(&saved.accounts[0], "http://127.0.0.1:9"),
+            api: Api::new(&saved.accounts[0], base),
             name: NAME.to_owned(),
             ctx,
             watches: WatchIds::default(),
             held: Mutex::default(),
-            closed: Mutex::default(),
+            limits: AtomicU32::new(0),
             warmed: AtomicBool::new(false),
         };
         (adapter, live, inbox)
@@ -940,6 +967,42 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(warmed, unread[..WARM_MOST]);
+    }
+
+    #[test]
+    fn once_the_account_is_closed_no_step_of_the_socket_thread_sends_a_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (_adapter, live, _inbox) = live_at(&format!("http://{}", listener.local_addr().unwrap()));
+        // The command thread met a lost sign-in.
+        assert!(live.close(&CallError::SignedOut("fake".into())));
+        let mut registration = Registration {
+            id: "00000000-0000-4000-8000-00000000fa01".into(),
+            path: "/punctual/prod-dynamite-prod-09-xx/user-targeted-changes".into(),
+            topics: Vec::new(),
+            created: (crate::hub::now(), 0),
+            ttl_s: 3600,
+            handle: "0123456789abcdef0123456789abcdef".into(),
+            key: "AAAAfakekey01".into(),
+        };
+        let gone = |result: Result<(), CallError>| matches!(result, Err(CallError::SignedOut(_)));
+        // The page, the listing, a renewal, chooseServer and the whole ladder.
+        assert!(matches!(live.connect(), Failure::SignedOut(_)));
+        assert!(gone(sync::listing(&live.api, &live.ctx, None).map(drop)));
+        assert!(gone(channel::renew(&live.api).map(drop)));
+        assert!(gone(Channel::open(&live.api, &registration, &live.watches, None, true).map(drop)));
+        assert!(gone(channel::reconnect(&live.api, &mut registration, crate::hub::now(), &live.watches, None).map(drop)));
+        // Expired, so the ladder would go straight to a renewal and then a page.
+        registration.ttl_s = 1;
+        registration.created.0 -= 10;
+        assert!(gone(channel::reconnect(&live.api, &mut registration, crate::hub::now(), &live.watches, None).map(drop)));
+        assert!(matches!(live.restart(&mut registration, None), Err(Failure::SignedOut(_))));
+        live.repair(None, &mut registration);
+        assert!(!live.ask_listing_for("s.AAAAfakeX9"));
+        assert!(
+            matches!(listener.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "a request left after the account was closed"
+        );
     }
 
     #[test]

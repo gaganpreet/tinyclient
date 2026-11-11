@@ -12,7 +12,12 @@
 //! Errors are told apart by what they ask of us (design §5.4): sign in again (`SignedOut`), act in
 //! a browser (`NeedsAttention`), wait (`Limited`), try later (`Dropped`), or give up on this one
 //! call (`Refused`). A 429 is waited out once, here, when Google says how long and that is not
-//! long; a second one is the caller's to report.
+//! long; a second one is the caller's to report. The socket thread's connect and reconnect calls
+//! use [`Api::rpc_once`] instead, so the adapter counts every 429 of a reconnect itself.
+//!
+//! Once Google signed the account out or asked for a browser, [`Api::close`] shuts the account:
+//! from then on no request leaves, from either thread or from a channel session made from this
+//! `Api`, until the adapter is started again (rules 8 and 9).
 
 use super::boot::{self, Boot, Page};
 use super::session;
@@ -63,6 +68,33 @@ pub struct Api {
     asked: Mutex<Option<Instant>>,
     /// The adapter's stop and its one interruptible wait, once the glue gives them.
     halt: OnceLock<Arc<dyn Halt>>,
+    /// Set once Google signed the account out or asked for a browser.
+    shut: Arc<Shut>,
+}
+
+/// Why no request may go to Google, once one may not. One per `Api`, shared with every channel
+/// session made from it, and checked before each request leaves.
+#[derive(Debug, Default)]
+pub struct Shut(Mutex<Option<CallError>>);
+
+impl Shut {
+    /// The error every request answers with now, if requests are shut.
+    pub fn why(&self) -> Option<CallError> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// `Err` with the reason when no request may leave.
+    pub fn check(&self) -> Result<(), CallError> {
+        self.why().map_or(Ok(()), Err)
+    }
+
+    /// Shuts requests after a lost sign-in or a challenge. The first reason stays; any other
+    /// error changes nothing.
+    pub fn close(&self, err: &CallError) {
+        if matches!(err, CallError::SignedOut(_) | CallError::NeedsAttention(_)) {
+            self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(|| err.clone());
+        }
+    }
 }
 
 /// The adapter's stop as the calls see it: whether it was stopped, and a wait that a stop cuts
@@ -133,7 +165,24 @@ impl Api {
             counter: AtomicU32::new(0),
             asked: Mutex::new(None),
             halt: OnceLock::new(),
+            shut: Arc::default(),
         }
+    }
+
+    /// Shuts the account after a lost sign-in or a challenge: no request leaves from then on.
+    /// The first reason stays. Any other error changes nothing.
+    pub fn close(&self, err: &CallError) {
+        self.shut.close(err);
+    }
+
+    /// Why no request may go to Google, if one may not.
+    pub fn closed(&self) -> Option<CallError> {
+        self.shut.why()
+    }
+
+    /// The account's shut state, for a channel session to check before each of its requests.
+    pub fn shut(&self) -> Arc<Shut> {
+        self.shut.clone()
     }
 
     /// Gives the calls the adapter's stop, so a wait (a 429's, the channel's) ends with it.
@@ -172,6 +221,7 @@ impl Api {
     /// any other page that is not Chat. It takes the new XSRF token and starts the counter `c`
     /// again at 1.
     pub fn bootstrap(&self) -> Result<Boot, CallError> {
+        self.shut.check()?;
         let url = format!("{}/", self.base);
         self.guard(&url)?;
         let (locale, cookies) = {
@@ -223,14 +273,7 @@ impl Api {
     /// The reply is answered as it came, `)]}'` included. A reply whose top-level tag is `er` is
     /// an error here, never an answer.
     pub fn rpc(&self, method: &str, space: Option<&str>, body: String) -> Result<String, CallError> {
-        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err(CallError::Refused(0, format!("{method:?} is not a Google Chat call")));
-        }
-        if let Some(space) = space {
-            if space.is_empty() || !space.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-                return Err(CallError::Refused(0, "not a Google Chat conversation".to_owned()));
-            }
-        }
+        valid(method, space)?;
         let mut waited = false;
         loop {
             match self.call(method, space, &body) {
@@ -245,8 +288,17 @@ impl Api {
         }
     }
 
+    /// As [`Api::rpc`], with no wait and no retry after a 429: the caller counts it. The socket
+    /// thread's connect and reconnect calls go this way, so a reconnect under a steady 429 makes
+    /// exactly as many requests as the adapter allows (rule 7).
+    pub fn rpc_once(&self, method: &str, space: Option<&str>, body: String) -> Result<String, CallError> {
+        valid(method, space)?;
+        self.call(method, space, &body)
+    }
+
     /// One `/api` request, with no retry.
     fn call(&self, method: &str, space: Option<&str>, body: &str) -> Result<String, CallError> {
+        self.shut.check()?;
         let xsrf = self.xsrf.lock().unwrap().clone();
         if xsrf.is_empty() {
             return Err(CallError::Dropped("Google Chat is not connected yet".to_owned()));
@@ -368,6 +420,19 @@ impl Api {
     }
 }
 
+/// Refuses a method or a conversation id that could change the request's address or headers.
+fn valid(method: &str, space: Option<&str>) -> Result<(), CallError> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(CallError::Refused(0, format!("{method:?} is not a Google Chat call")));
+    }
+    if let Some(space) = space {
+        if space.is_empty() || !space.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(CallError::Refused(0, "not a Google Chat conversation".to_owned()));
+        }
+    }
+    Ok(())
+}
+
 /// The app name Google's sign-in pages carry (spec §2.3).
 const SIGN_IN_APP: &str = "AccountsSignInUi";
 
@@ -409,7 +474,8 @@ fn signed_out() -> CallError {
 
 fn attention() -> CallError {
     CallError::NeedsAttention(
-        "Google wants you to confirm something before Google Chat works. Open chat.google.com in a browser, then try again."
+        "Google wants you to confirm something before Google Chat works. Open chat.google.com in a browser and do what it \
+         asks. Then sign in to Google Chat again in tinyclient, or restart tinyclient."
             .to_owned(),
     )
 }

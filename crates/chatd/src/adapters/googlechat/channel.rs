@@ -27,12 +27,16 @@
 //!    once more; only if that fails, one new bootstrap for a fresh registration, then once more.
 //! 4. Anything else is the caller's: `keep_connected` backs off.
 //!
+//! Every request a session makes (chooseServer, init, each GET, a forward POST, `refreshCreds`,
+//! the terminate POST) first checks the account's [`Shut`]: once Google signed the account out or
+//! asked for a browser, a session made from that `Api` sends nothing more.
+//!
 //! Wire shapes are from our two captures (live findings V5-V10, live findings 3 F1-F10). Values
 //! whose place the captures showed but not their meaning are marked [U]: field 9 of a resumed
 //! watch, and chooseServer's field 2, which is left out.
 
 use super::boot::{self, Registration};
-use super::http::{Api, CallError, Halt};
+use super::http::{Api, CallError, Halt, Shut};
 use super::schema::{self, ConversationRef, Event, WireView};
 use super::arrays;
 use crate::adapters::Context;
@@ -152,6 +156,8 @@ impl WatchIds {
 pub struct Channel {
     agent: ureq::Agent,
     stop: Arc<Stop>,
+    /// The account's shut state (`Api::shut`); `None` in a unit test with no `Api`.
+    shut: Option<Arc<Shut>>,
     base: String,
     region: String,
     key: String,
@@ -203,7 +209,7 @@ impl Channel {
     /// `resume`, the watch goes on from that point; `again` marks a chooseServer after a lost
     /// session, as the browser marks its retries (field 3 = now).
     pub fn open(api: &Api, registration: &Registration, watches: &WatchIds, resume: Option<Resume>, again: bool) -> Result<Channel, CallError> {
-        let result = Channel::build(api.base(), api.browser_headers(), registration, watches, timing(), resume, again, api.halt());
+        let result = Channel::build(api.base(), api.browser_headers(), registration, watches, timing(), resume, again, api.halt(), Some(api.shut()));
         if let Ok(channel) = &result {
             let cookies: Vec<&str> = channel.cookies.iter().map(String::as_str).collect();
             if !cookies.is_empty() {
@@ -227,7 +233,7 @@ impl Channel {
         resume: Option<Resume>,
         again: bool,
     ) -> Result<Channel, CallError> {
-        Channel::build(base, headers, registration, watches, timing, resume, again, None)
+        Channel::build(base, headers, registration, watches, timing, resume, again, None, None)
     }
 
     #[allow(clippy::too_many_arguments, reason = "one private constructor behind open and open_at")]
@@ -240,6 +246,7 @@ impl Channel {
         resume: Option<Resume>,
         again: bool,
         halt: Option<Arc<dyn Halt>>,
+        shut: Option<Arc<Shut>>,
     ) -> Result<Channel, CallError> {
         let stop = Arc::new(Stop::default());
         if let Some(halt) = halt {
@@ -254,6 +261,7 @@ impl Channel {
         let mut channel = Channel {
             agent,
             stop,
+            shut,
             base: base.trim_end_matches('/').to_owned(),
             region: region(&registration.path),
             key: registration.key.clone(),
@@ -473,7 +481,9 @@ impl Channel {
     /// Ends the session as the browser does when it drops one that still works (live findings 2,
     /// V10): one `TYPE=terminate` POST, no body, no retry, and no `X-Goog-AuthUser`.
     pub fn terminate(&mut self) {
-        if self.sid.is_empty() {
+        if self.sid.is_empty() || self.refused().is_err() {
+            self.sid.clear();
+            self.poll = None;
             return;
         }
         self.poll = None;
@@ -493,6 +503,11 @@ impl Channel {
         }
         let _ = request.send("");
         self.sid.clear();
+    }
+
+    /// `Err` with the reason when the account is shut and no request may leave.
+    fn refused(&self) -> Result<(), CallError> {
+        self.shut.as_ref().map_or(Ok(()), |shut| shut.check())
     }
 
     fn channel_url(&self, query: &[(&str, String)]) -> String {
@@ -607,6 +622,7 @@ impl Channel {
     }
 
     fn long_poll(&mut self, attempt: u32) -> Result<Poll, CallError> {
+        self.refused()?;
         let url = self.channel_url(&[
             ("VER", VER.into()),
             ("gsessionid", self.gsessionid.clone()),
@@ -661,6 +677,7 @@ impl Channel {
         body: String,
         what: &str,
     ) -> Result<String, CallError> {
+        self.refused()?;
         let mut request = self.agent.post(url).header("Content-Type", content_type);
         for (name, value) in self.http_headers(false) {
             request = request.header(name, &value);
@@ -757,9 +774,10 @@ pub fn reconnect(api: &Api, registration: &mut Registration, now_s: i64, watches
 
 /// A fresh registration without loading the page: `paginated_world` with field 9 = 1, whose reply
 /// holds one at field 10 (live findings 2, V11; live findings 3, D3). Also answers the reply's
-/// message as JSON text, a listing as current as the page's.
+/// message as JSON text, a listing as current as the page's. A 429 is not waited out here: the
+/// caller's ladder counts it with the others.
 pub fn renew(api: &Api) -> Result<(Registration, String), CallError> {
-    let text = api.rpc(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
+    let text = api.rpc_once(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
     let reply = arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))?;
     let fresh = boot::registration_in(&reply)
         .ok_or_else(|| CallError::Dropped("Google Chat's listing held no new live registration.".into()))?;
@@ -1566,7 +1584,10 @@ mod tests {
         for (name, value) in [("RID", "rpc"), ("SID", "SIDfake1"), ("AID", "0"), ("CI", "0"), ("TYPE", "xmlhttp"), ("VER", "8"), ("t", "1")] {
             assert_eq!(poll.query.get(name).map(String::as_str), Some(value), "{name}");
         }
-        assert_eq!(poll.query.get("zx").map(String::len), Some(12));
+        // Two random numbers in base 36: 2 to 12 characters, not always 12.
+        let zx = poll.query.get("zx").cloned().unwrap_or_default();
+        assert!((2..=12).contains(&zx.len()), "{zx}");
+        assert!(zx.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()), "{zx}");
         assert!(!poll.headers.contains_key("origin"));
         assert_eq!(poll.headers.get("referer").map(String::as_str), Some("https://chat.google.com/"));
         assert_eq!(poll.headers.get("cookie").map(String::as_str), Some("SID=fake01; HSID=fake02"));
@@ -1637,6 +1658,31 @@ mod tests {
         }
         let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
         assert!(matches!(channel.pump(&never), Err(CallError::Restart(_))));
+    }
+
+    #[test]
+    fn once_the_account_is_shut_a_session_sends_nothing_more() {
+        let (base, seen) = standard(vec![]);
+        let shut = Arc::new(Shut::default());
+        let mut channel =
+            Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, Some(shut.clone())).unwrap();
+        assert_eq!(all(&seen).len(), 3, "chooseServer, init and the first poll");
+        // The command thread meets a lost sign-in while the poll is open.
+        shut.close(&CallError::SignedOut("fake".into()));
+        channel.poll = None;
+        channel.token = Some("AAAAfak1".into());
+        let gone = |result: Result<(), CallError>| matches!(result, Err(CallError::SignedOut(_)));
+        // The next poll, a forward POST, refreshCreds and the terminate POST send nothing.
+        assert!(matches!(channel.pump(&never), Err(CallError::SignedOut(_))));
+        assert!(gone(channel.forward(&[typing_watch(2, "AAAAfake01")])));
+        channel.refresh_creds();
+        channel.terminate();
+        // A new session from the same account: no chooseServer, no init.
+        let again = Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, true, None, Some(shut));
+        assert!(matches!(again, Err(CallError::SignedOut(_))));
+        std::thread::sleep(Duration::from_millis(200));
+        let sent: Vec<String> = all(&seen).into_iter().map(|call| format!("{} {}", call.method, call.path)).collect();
+        assert!(sent.is_empty(), "requests after the account was shut: {sent:?}");
     }
 
     #[test]

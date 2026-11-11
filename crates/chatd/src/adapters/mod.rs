@@ -1377,6 +1377,16 @@ const RETRY_CEILING: Duration = Duration::from_secs(900);
 /// How long a fetched history is trusted. The socket keeps it current in between.
 const FRESH: Duration = Duration::from_secs(60);
 
+/// [`FRESH`], which a test may shorten with `TINYCLIENT_FRESH_MS`, honoured only in a scratch
+/// directory (as `net::address` honours its variables): a test that connects several times
+/// within a minute can then see whether an adapter asks for the same history again.
+fn fresh() -> Duration {
+    (!crate::session::enabled())
+        .then(|| std::env::var("TINYCLIENT_FRESH_MS").ok()?.parse::<u64>().ok())
+        .flatten()
+        .map_or(FRESH, Duration::from_millis)
+}
+
 /// Runs an adapter's commands until it is stopped. What the user is waiting on goes first.
 /// `pace` is the pause after a history fetch, to stay inside the network's rate limit.
 ///
@@ -1396,6 +1406,7 @@ pub(crate) fn serve_commands(
     let mut urgent = VecDeque::new();
     let mut warm = VecDeque::new();
     let mut fetched: HashMap<String, Instant> = HashMap::new();
+    let fresh = fresh();
     while !ctx.stopped() {
         if urgent.is_empty() && warm.is_empty() {
             match inbox.recv() {
@@ -1424,7 +1435,7 @@ pub(crate) fn serve_commands(
                 None => continue,
             },
         };
-        if fetched.get(&id).is_some_and(|at| at.elapsed() < FRESH) {
+        if fetched.get(&id).is_some_and(|at| at.elapsed() < fresh) {
             continue;
         }
         if catch_unwind(AssertUnwindSafe(|| backfill(&id))).is_err() && (!ctx.panicked("command") || ctx.pause(PANIC_PAUSE_COMMANDS)) {

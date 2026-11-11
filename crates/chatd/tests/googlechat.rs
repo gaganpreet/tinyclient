@@ -1081,14 +1081,19 @@ fn unread_conversations_are_warmed_once_however_often_the_first_connect_is_tried
     let fake = Fake::start();
     // The first two connects fail at the live channel, after the page and its listing.
     fake.refuse_choose_server(2);
-    let world = World::on(fake, Some(fake::session_json(agent())), &[]);
+    // A fetched page is not trusted for long, so a second warm would ask Google again.
+    let world = World::on(fake, Some(fake::session_json(agent())), &[("TINYCLIENT_FRESH_MS", "0")]);
     world.ready();
     world.settled(Duration::from_secs(3));
     assert_eq!(world.fake.bootstraps().len(), 3, "three connects");
     // The direct message with Ada and Orchard are the unread ones (the fixture's counts 1 and 2).
     for unread in [DM_ADA, ORCHARD] {
-        let pages = world.fake.rpc("list_topics").into_iter().filter(|call| call.conversation().as_deref() == Some(unread)).count();
-        assert_eq!(pages, 1, "{unread} was warmed {pages} times");
+        let pages: Vec<fake::Call> = world.fake.rpc("list_topics").into_iter().filter(|call| call.conversation().as_deref() == Some(unread)).collect();
+        assert_eq!(pages.len(), 1, "{unread} was warmed {} times", pages.len());
+        // The listing's cursors were held before the warm: field 9 (the account revision) and
+        // 10 (the conversation's revision) go with it.
+        let page = &pages[0];
+        assert!(page.field(9).is_some() && page.field(10).is_some(), "{unread} was warmed without the listing's cursors");
     }
     assert_eq!(world.fake.rpc("list_topics").len(), 2, "a conversation that is not unread was warmed");
 }
@@ -1136,29 +1141,49 @@ fn a_429_is_waited_out_once_and_a_second_is_given_up() {
 }
 
 #[test]
-fn a_reconnect_limited_twice_says_so_and_stops_until_the_next_connect_clears_it() {
+fn a_reconnect_under_a_steady_429_asks_twice_says_so_and_waits_out_the_second_before_trying_again() {
     let world = World::start();
     world.ready();
     world.settled(Duration::from_secs(2));
 
-    // Each try of the ladder: chooseServer refused, then the renewal limited (the call itself
-    // waits out one 429 and is limited again).
-    world.fake.refuse_choose_server(2);
-    for _ in 0..4 {
-        world.fake.script("paginated_world", Reply::too_many(1));
+    // For as long as it lasts, each try of the ladder finds chooseServer refused and the renewal
+    // limited.
+    const RETRY_AFTER: Duration = Duration::from_secs(3);
+    world.fake.refuse_choose_server(1000);
+    for _ in 0..50 {
+        world.fake.script("paginated_world", Reply::too_many(RETRY_AFTER.as_secs() as u32));
     }
     world.fake.lose_session();
     let said = world.until("the account to say it was slowed", || world.status().map(|status| status.required).filter(|required| !required.is_empty()));
     assert!(said.contains("slow down"), "{said}");
+    // Google stops limiting; the ladder has already given up.
+    world.fake.refuse_choose_server(0);
+    world.fake.unscript("paginated_world");
 
-    // The ladder stopped; the next connect (keep_connected's) loads the page and works, and the
-    // words go.
+    // The next connect (keep_connected's) loads the page and works, and the words go.
     world.until("the next connect", || world.status().filter(|status| status.link == Link::Connected && status.required.is_empty()));
     world.settled(Duration::from_secs(2));
+    // One try, one retry after the full Retry-After, and no more: the renewal itself does not
+    // wait out a 429 of its own.
     let renewals = world.fake.rpc("paginated_world");
-    assert_eq!(renewals.len(), 4, "the limited renewal was tried more than twice");
-    assert!(renewals[2].at - renewals[1].at >= Duration::from_secs(1), "the second try did not wait out Retry-After");
-    assert_eq!(world.fake.bootstraps().len(), 2, "one new page, from the next connect");
+    assert_eq!(renewals.len(), 2, "a steady 429 was asked {} times", renewals.len());
+    assert!(renewals[1].at - renewals[0].at >= RETRY_AFTER, "the retry did not wait out Retry-After");
+    // The second 429's Retry-After is waited out before keep_connected tries again.
+    let pages = world.fake.bootstraps();
+    assert_eq!(pages.len(), 2, "one new page, from the next connect");
+    assert!(pages[1].at - renewals[1].at >= RETRY_AFTER, "the next connect came before the second Retry-After");
+}
+
+#[test]
+fn a_429_at_connect_is_tried_once_more_then_said_and_the_next_connect_that_works_clears_it() {
+    let fake = Fake::start();
+    fake.limit_pages(2, 1);
+    let world = World::on(fake, Some(fake::session_json(agent())), &[]);
+    let said = world.until("the account to say it was slowed", || world.status().map(|status| status.required).filter(|required| !required.is_empty()));
+    assert!(said.contains("slow down"), "{said}");
+    assert_eq!(world.fake.bootstraps().len(), 2, "said only after one retry");
+    world.until("the connect after the limit", || world.status().filter(|status| status.link == Link::Connected && status.required.is_empty()));
+    assert_eq!(world.fake.bootstraps().len(), 3);
 }
 
 #[test]
@@ -1249,6 +1274,10 @@ fn stand_in_helper(dir: &std::path::Path) -> PathBuf {
     let dir = std::env::var("TINYCLIENT_LOGIN_DIR").unwrap();
     let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     std::fs::write(format!("{dir}/args"), args).unwrap();
+    if std::path::Path::new(&format!("{dir}/hold")).exists() {
+        std::fs::write(format!("{dir}/pid"), std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
     let code: i32 = std::fs::read_to_string(format!("{dir}/code")).unwrap().trim().parse().unwrap();
     if code == 0 {
         print!("{}", std::fs::read_to_string(format!("{dir}/out")).unwrap());
@@ -1306,6 +1335,30 @@ fn signing_in_runs_the_helper_reads_the_page_and_keeps_the_account_and_a_closed_
     let page = world.fake.bootstraps().last().unwrap().clone();
     assert!(page.header("cookie").is_some_and(|cookies| cookies.contains("SID=fakeSIDcookie0001")));
     assert_eq!((page.header("user-agent"), page.header("accept-language")), (Some(agent()), Some(LOCALE)));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_the_sheet_stops_the_helper_at_once_and_keeps_nothing() {
+    let scratch = std::env::temp_dir().join(format!("tinyclient-gchat-cancel-{}", std::process::id()));
+    let helper = stand_in_helper(&scratch);
+    std::fs::write(scratch.join("out"), fake::helper_output(agent())).unwrap();
+    std::fs::write(scratch.join("code"), "0").unwrap();
+    std::fs::write(scratch.join("hold"), "").unwrap();
+    let vars = [("TINYCLIENT_LOGIN", helper.to_str().unwrap()), ("TINYCLIENT_LOGIN_DIR", scratch.to_str().unwrap())];
+    let world = World::with(None, &vars);
+    assert!(matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }));
+    world.sign_in(Some(SignInInput::OpenBrowser));
+    // The helper is up and holding, as one does while the user signs in.
+    let pid = world.until("the helper to start", || std::fs::read_to_string(scratch.join("pid")).ok());
+    let running = || Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    assert!(running());
+    world.ask(Request::SignInCancel { network: Network::GoogleChat });
+    world.within(Duration::from_secs(2), "the helper to stop", || (!running()).then_some(()));
+    sleep(Duration::from_millis(300));
+    assert!(world.saved().is_none() && world.status().is_none(), "a cancelled sign-in kept something");
+    assert!(world.fake.calls().is_empty(), "Google was asked although the sign-in was cancelled");
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
