@@ -1,9 +1,11 @@
 //! Binary protobuf, read and written by hand: varints, tags, length-delimited fields, and unknown
 //! fields skipped. Field numbers come from the specification; every name here is ours.
 //!
-//! It is used for the realtime event envelopes, each of which comes base64 inside a channel chunk
-//! (live findings V8). `/api` requests and replies are positional JSON arrays instead (V4,
-//! `arrays.rs`).
+//! It is used only for the realtime event envelopes, each of which comes base64 inside a channel
+//! chunk (live findings V8): `from_base64` gives the bytes, and `schema` reads the envelope through
+//! `WireView`. Payloads sit in envelope field 8, each with its kind at payload field 12 (V22).
+//! `/api` requests and replies are positional JSON arrays instead (V4, `arrays.rs`); the writer
+//! stays for tests, which build envelopes with it.
 //!
 //! Every field we write is a plain int, bool, string, bytes or message (spec §4), so there is no
 //! zigzag and no fixed-width writer. The reader borrows from the input and never allocates, so a
@@ -157,6 +159,25 @@ impl<'a> Iterator for Fields<'a> {
         }
         found
     }
+}
+
+/// The largest event envelope we decode. The envelopes in the capture were a few hundred bytes
+/// to a few KB (live findings V8); a whole channel chunk is capped at 1 MiB of text anyway, so
+/// this only stops one event from taking all of it.
+pub const MAX_ENVELOPE: usize = 256 << 10;
+
+/// The bytes of one event envelope, from the standard base64 text a channel event carries
+/// (live findings V8). `None` for text that is not base64 or would decode past `MAX_ENVELOPE`.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    let text = text.trim();
+    // Checked before decoding, so an oversized text costs nothing: 4 characters are 3 bytes.
+    if text.len() / 4 * 3 > MAX_ENVELOPE {
+        return None;
+    }
+    // The capture shows padded text; unpadded is taken too, since it means the same bytes.
+    STANDARD.decode(text).or_else(|_| STANDARD_NO_PAD.decode(text)).ok()
 }
 
 /// The value of field `f`, if the message has it.
@@ -323,6 +344,34 @@ mod tests {
         bytes.extend(varint_bytes(1 << 63));
         bytes.push(0);
         assert_eq!(get(&bytes, 1), None);
+    }
+
+    #[test]
+    fn an_envelope_reads_from_standard_base64_padded_or_not() {
+        let mut writer = Writer::new();
+        writer.message(8, |payload| {
+            payload.varint(12, 6);
+            payload.message(6, |posted| posted.message(1, |message| message.string(10, "hi")));
+        });
+        let envelope = writer.finish();
+        use base64::Engine;
+        let padded = base64::engine::general_purpose::STANDARD.encode(&envelope);
+        let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&envelope);
+        assert_eq!(from_base64(&padded).as_deref(), Some(&envelope[..]));
+        assert_eq!(from_base64(&unpadded).as_deref(), Some(&envelope[..]));
+        let Some(Value::Bytes(payload)) = get(&envelope, 8) else { panic!("no field 8") };
+        assert_eq!(get(payload, 12), Some(Value::Varint(6)));
+    }
+
+    #[test]
+    fn base64_that_is_bad_or_too_large_gives_none() {
+        assert_eq!(from_base64("not base64!"), None);
+        assert_eq!(from_base64("-_-_"), None);
+        assert_eq!(from_base64(""), Some(Vec::new()));
+        let large = "A".repeat((MAX_ENVELOPE / 3 + 2) * 4);
+        assert_eq!(from_base64(&large), None);
+        let fits = "A".repeat(MAX_ENVELOPE / 3 * 4);
+        assert_eq!(from_base64(&fits).map(|b| b.len()), Some(MAX_ENVELOPE / 3 * 3));
     }
 
     /// A small xorshift generator, so the random inputs are the same on every run.
