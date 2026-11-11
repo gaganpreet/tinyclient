@@ -4,6 +4,7 @@
 //! thread; chatd answers each connection on its own thread for that reason.
 
 use std::io::Write;
+use std::ops::Range;
 
 /// Under [`crate::support_dir`]. Every process appends to it; it is cut back to nothing once it
 /// passes [`CRASH_LOG_LIMIT`].
@@ -21,9 +22,11 @@ pub const CRASH_LOG_LIMIT: u64 = 256 * 1024;
 /// the account password in a socket address (`password=`) and as Basic credentials, the key in
 /// a device-link address (`pub_key=`), and the key to the account's state (`"vault"`). For
 /// Google Chat: the whole value of `Cookie` and `Set-Cookie`, the values of Google's session
-/// cookies (`SID=`, `SAPISID=`, `COMPASS=`, every `__Secure-` and `__Host-` name, ...), the
-/// `x-framework-xsrf-token` header, the page's `"SMqcke"`, `"WZsZ1e"` and `"FdrFJe"` values,
-/// `SAPISIDHASH` values, the channel's `csessionid=` and `f.sid=`, and `key=` on Google hosts.
+/// cookies (`SID=`, `SAPISID=`, `COMPASS=`, every `__Secure-` and `__Host-` name, ...), also
+/// in JSON (`"SID":"…"`, `{"name":"SID","value":"…"}`), the `x-framework-xsrf-token` header,
+/// the page's `"SMqcke"`, `"WZsZ1e"` and `"FdrFJe"` values, `SAPISIDHASH` values, the
+/// channel's `csessionid=`, `gsessionid=` and `f.sid=`, and `key=` on Google hosts. A JSON field
+/// is also found escaped inside another JSON string (`\"SMqcke\":\"…\"`).
 pub fn redact(text: &str) -> String {
     let text = strip_google_keys(&strip_userinfo(&strip_pem(text)));
     let mut out = String::with_capacity(text.len());
@@ -62,10 +65,11 @@ const COOKIE_PREFIXES: [&str; 2] = ["__Secure-", "__Host-"];
 /// Schemes of Google's hashed-cookie authorization, as they appear before the value.
 const COOKIE_HASHES: [&str; 3] = ["sapisidhash ", "sapisid1phash ", "sapisid3phash "];
 /// URL or form parameters whose value is a credential or a signature: the name stays.
-const PARAMS: [&str; 19] = [
+const PARAMS: [&str; 20] = [
     "token=", "access_token=", "refresh_token=", "id_token=", "skypetoken=", "hm=", "tempauth=", "sig=",
     "x-amz-signature=", "x-amz-credential=", "x-amz-security-token=", "signature=", "code=", "password=", "pub_key=",
     "a=ice-pwd:", "a=fingerprint:", "csessionid=", "f.sid=",
+    "gsessionid=",
 ];
 /// JSON fields whose string value is a credential. `SMqcke`, `WZsZ1e` and `FdrFJe` are values
 /// in the Google Chat page's JSON that the client sends back as session identifiers.
@@ -136,21 +140,24 @@ fn secret_at(text: &str) -> Option<(usize, usize)> {
         let end = value_end(text, param.len());
         return (end > param.len()).then_some((param.len(), end));
     }
-    if let Some(rest) = text.strip_prefix('"') {
-        for field in FIELDS {
-            if !starts_with_ignore_case(rest, field) || !rest[field.len()..].starts_with('"') {
-                continue;
-            }
-            let after = &rest[field.len() + 1..];
-            let value = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-            let keep = text.len() - value.len();
-            let mut escaped = false;
-            let close = value.find(|c: char| {
-                let close = c == '"' && !escaped;
-                escaped = c == '\\' && !escaped;
-                close
-            })?;
-            return (close > 0).then_some((keep, keep + close));
+    // JSON as it is (`"token":"…"`), or escaped inside another JSON string (`\"token\":\"…\"`),
+    // as a page's inline data is.
+    let quote = if text.starts_with("\\\"") { "\\\"" } else { "\"" };
+    if let Some((key, value)) = json_pair(text, quote) {
+        let name = &text[key];
+        // A cookie as an object, as browsers and cookie files write one: `{"name":"SID",
+        // "value":"…"}`. The value is taken whichever of the two comes first.
+        let found = if name == "name" && cookie_name(&text[value.clone()]) {
+            json_key_in_object(text, value.end, quote, "value")
+        } else if name == "value" && json_key_in_object(text, value.end, quote, "name").is_some_and(|other| cookie_name(&text[other])) {
+            Some(value)
+        } else if FIELDS.iter().any(|field| field.eq_ignore_ascii_case(name)) || cookie_name(name) {
+            Some(value)
+        } else {
+            None
+        };
+        if let Some(value) = found {
+            return (!value.is_empty()).then_some((value.start, value.end));
         }
     }
     if text.starts_with("eyJ") {
@@ -159,6 +166,54 @@ fn secret_at(text: &str) -> Option<(usize, usize)> {
         }
     }
     dotted_token(text).map(|end| (0, end))
+}
+
+/// Whether a name, standing alone as a JSON key or value, is one of Google's session cookies.
+fn cookie_name(name: &str) -> bool {
+    COOKIES.iter().any(|cookie| cookie.strip_suffix('=') == Some(name))
+        || COOKIE_PREFIXES.iter().any(|prefix| name.len() > prefix.len() && name.starts_with(prefix))
+}
+
+/// A JSON string at the front of `text`, quoted with `quote` (`"`, or `\"` when it is escaped
+/// inside another string): where what is inside it starts and ends.
+fn json_string(text: &str, quote: &str) -> Option<Range<usize>> {
+    let inside = text.strip_prefix(quote)?;
+    let mut escaped = false;
+    let close = if quote == "\"" {
+        inside.find(|c: char| {
+            let close = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            close
+        })?
+    } else {
+        inside.find(quote)?
+    };
+    Some(quote.len()..quote.len() + close)
+}
+
+/// A JSON key and its string value at the front of `text`: where each one's text is.
+fn json_pair(text: &str, quote: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let key = json_string(text, quote)?;
+    let value_at = text[key.end + quote.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let offset = text.len() - value_at.len();
+    let value = json_string(value_at, quote)?;
+    Some((key, offset + value.start..offset + value.end))
+}
+
+/// Where the string value of `key` is in `text`, looking from `from` to the end of the JSON
+/// object, which for a cookie is a few hundred bytes.
+fn json_key_in_object(text: &str, from: usize, quote: &str, key: &str) -> Option<Range<usize>> {
+    let object = from..text[from..].find('}').map_or(text.len(), |end| from + end);
+    let needle = format!("{quote}{key}{quote}");
+    let mut at = object.start;
+    while let Some(found) = text[at..object.end].find(&needle) {
+        at += found;
+        if let Some((_, value)) = json_pair(&text[at..], quote) {
+            return Some(at + value.start..at + value.end);
+        }
+        at += needle.len();
+    }
+    None
 }
 
 fn jwt_at(text: &str) -> Option<usize> {
@@ -457,6 +512,45 @@ mod tests {
             "SAPISIDHASH [redacted] SAPISID1PHASH [redacted] SAPISID3PHASH [redacted]"
         );
         assert_eq!(redact("authorization: SAPISIDHASH 17_aa sent"), "authorization: [redacted] sent");
+    }
+
+    #[test]
+    fn cookies_written_as_json_lose_their_values() {
+        assert_eq!(
+            redact(r#"{"cookies":{"SID":"g.a0_X","__Secure-1PSIDTS":"sidts-Y","__Host-GAPS":"1:Z","theme":"dark"}}"#),
+            r#"{"cookies":{"SID":"[redacted]","__Secure-1PSIDTS":"[redacted]","__Host-GAPS":"[redacted]","theme":"dark"}}"#
+        );
+        assert_eq!(
+            redact(r#"[{"name":"SID","value":"g.a0_X","domain":".google.com"},{"name":"theme","value":"dark"}]"#),
+            r#"[{"name":"SID","value":"[redacted]","domain":".google.com"},{"name":"theme","value":"dark"}]"#
+        );
+        // The value first, and with spaces, as a pretty printer writes it.
+        assert_eq!(
+            redact(r#"{"value": "sidts-Y", "name": "__Secure-3PSIDTS"} {"value": "1", "name": "lang"}"#),
+            r#"{"value": "[redacted]", "name": "__Secure-3PSIDTS"} {"value": "1", "name": "lang"}"#
+        );
+        // A name alone, a cookie's name as an ordinary value, or a prefix with nothing after it.
+        for plain in [r#"{"name":"SID"}"#, r#"{"user":"SID","value":"x"}"#, r#"{"__Secure-":"x"}"#, r#"{"sid":"x"}"#] {
+            assert_eq!(redact(plain), plain);
+        }
+    }
+
+    #[test]
+    fn a_json_field_escaped_inside_a_string_loses_its_value() {
+        assert_eq!(
+            redact(r#"data: "{\"SMqcke\":\"AKwhg-1\",\"qwAQke\":\"Dynamite\"}""#),
+            r#"data: "{\"SMqcke\":\"[redacted]\",\"qwAQke\":\"Dynamite\"}""#
+        );
+        assert_eq!(redact(r#"\"token\": \"abc\" \"SID\":\"g.a0\""#), r#"\"token\": \"[redacted]\" \"SID\":\"[redacted]\""#);
+        assert_eq!(redact(r#"\"name\":\"SID\",\"value\":\"g.a0\""#), r#"\"name\":\"SID\",\"value\":\"[redacted]\""#);
+    }
+
+    #[test]
+    fn the_realtime_channel_session_id_loses_its_value() {
+        assert_eq!(
+            redact("GET https://chat.google.com/punctual/prod-04-us/multi-watch/channel?VER=8&gsessionid=Ab_c-1&SID=Xy9&RID=rpc&AID=3 failed"),
+            "GET https://chat.google.com/punctual/prod-04-us/multi-watch/channel?VER=8&gsessionid=[redacted]&SID=[redacted]&RID=rpc&AID=3 failed"
+        );
     }
 
     #[test]
