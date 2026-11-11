@@ -39,3 +39,21 @@ pub fn tcp(stream: &MaybeTlsStream<TcpStream>) -> Option<&TcpStream> {
         _ => None,
     }
 }
+
+/// An HTTP agent whose TCP connections come from `tcp`, with this module's TLS on top for
+/// `https` (and none for the plain `http` of a test). ureq's own timeouts bound a whole body,
+/// not one read, so a long poll that must wake on its own read tick brings its own TCP layer
+/// (Google Chat's live channel). `config` should carry `config()` as its TLS settings.
+///
+/// This uses ureq's `unversioned` transport API, which may change in a minor ureq release; the
+/// lock file pins the version this was written against.
+pub fn agent_over<C>(tcp: C, config: ureq::config::Config) -> ureq::Agent
+where
+    C: ureq::unversioned::transport::Connector<()>,
+{
+    #[cfg(not(target_os = "android"))]
+    let connector = tcp.chain(ureq::unversioned::transport::NativeTlsConnector::default());
+    #[cfg(target_os = "android")]
+    let connector = tcp.chain(ureq::unversioned::transport::RustlsConnector::default());
+    ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default())
+}
