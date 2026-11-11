@@ -1,0 +1,21 @@
+crates/protocol/src/crash.rs
+  s_df8053a480300c::t_71c9a55d2f049c 22-26,28,53-63,65,68,70-77,100-119,229-255,257-267
+  s_df8053a480300c::t_6e5ecfc14ac1d2 256,383-460
+  s_df8053a480300c::t_a1209476d13543 268,461
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "18e49c800a2d67aeb9a8ce32923a2bd4e33e547c",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
