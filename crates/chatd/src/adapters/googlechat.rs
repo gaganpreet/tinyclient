@@ -81,6 +81,9 @@ const NAME: &str = "Google Chat";
 /// honest value is "idle" (field 2 = 2), sent after a user action, never on a timer.
 const SEND_HEARTBEAT: bool = false;
 
+/// What a command answers, with no call made, once Google Chat signed the account out.
+const SIGN_IN_AGAIN: &str = "Google Chat needs you to sign in again.";
+
 /// After the live session is lost, the next attempt waits this long, doubling each time it
 /// fails, up to [`RESTART_CEILING`], with up to a quarter more at random so many clients never
 /// retry in step. The browser doubles from about 1 s up to about 8 minutes (live findings 2,
@@ -145,6 +148,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         ctx,
         watches: WatchIds::default(),
         held: Mutex::default(),
+        closed: Mutex::default(),
     });
     // Every wait inside a call (a 429's, the channel's retry) ends when the adapter stops.
     live.api.set_halt(Arc::new(live.ctx.clone()));
@@ -156,7 +160,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
     std::thread::Builder::new()
         .name("googlechat-commands".into())
         .spawn(move || {
-            serve_commands(&live.ctx, inbox, PACE, |id| live.report(live.newest_page(id)), |command| live.serve(command));
+            serve_commands(&live.ctx, inbox, PACE, |id| live.backfill(id), |command| live.serve(command));
         })
         .map_err(|err| err.to_string())?;
     Ok(())
@@ -170,6 +174,28 @@ struct Live {
     name: String,
     watches: WatchIds,
     held: Mutex<Held>,
+    /// Set by whichever thread first sees Google sign the account out or ask for a browser:
+    /// from then on no call goes to Google from either thread (rules 8 and 9) until a connect
+    /// works again.
+    closed: Mutex<Option<Closed>>,
+}
+
+/// Why no call goes to Google.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Closed {
+    SignedOut(String),
+    /// Google wants the user in a browser first; its words.
+    Attention(String),
+}
+
+impl Closed {
+    /// What a refused command tells the user.
+    fn words(&self) -> &str {
+        match self {
+            Closed::SignedOut(_) => SIGN_IN_AGAIN,
+            Closed::Attention(why) => why,
+        }
+    }
 }
 
 /// What later calls need from the listing and the stream. Bounded by [`HELD_MOST`].
@@ -191,6 +217,41 @@ struct Held {
 impl Live {
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Why no call may go to Google now, if one may not.
+    fn closed(&self) -> Option<Closed> {
+        self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Notes a lost sign-in or a challenge, whichever thread met it, so neither calls again. The
+    /// first reason stays. True when `err` was one of them.
+    fn close(&self, err: &CallError) -> bool {
+        let closed = match err {
+            CallError::SignedOut(why) => Closed::SignedOut(why.clone()),
+            CallError::NeedsAttention(why) => {
+                self.ctx.attention(why);
+                Closed::Attention(why.clone())
+            }
+            _ => return false,
+        };
+        self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert(closed);
+        true
+    }
+
+    /// A connect worked: calls may go again, and nothing is asked of the user any more.
+    fn reopen(&self) {
+        *self.closed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.ctx.attention("");
+    }
+
+    /// What the socket thread does once the account is closed: a lost sign-in ends the adapter's
+    /// connection for good, and a challenge waits for the user (no retry, rule 9).
+    fn closed_failure(&self, closed: Closed) -> Failure {
+        match closed {
+            Closed::SignedOut(why) => Failure::SignedOut(why),
+            Closed::Attention(why) => self.attention(&why),
+        }
     }
 
     /// Writes rotated cookies back to the keychain, once per change.
@@ -245,6 +306,7 @@ impl Live {
             return Failure::Dropped("stopped".to_owned());
         }
         tracing::info!("googlechat: connected (heartbeat {})", if SEND_HEARTBEAT { "on" } else { "off" });
+        self.reopen();
         ctx.link(Link::Connected);
         // Whether this session's gap was already repaired (a session from the page has none).
         let mut repaired = true;
@@ -259,8 +321,7 @@ impl Live {
             match next {
                 Ok(Some(events)) => events.into_iter().for_each(|event| self.apply(event)),
                 Ok(None) => {}
-                Err(CallError::SignedOut(why)) => return Failure::SignedOut(why),
-                Err(CallError::NeedsAttention(why)) => return self.attention(&why),
+                Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return self.failure(err),
                 Err(err) => {
                     tracing::info!("googlechat: the live session ended: {}", super::net::redact(&format!("{err:?}")));
                     let resume = channel.resume_point();
@@ -273,6 +334,11 @@ impl Live {
             // The server would not resume the stream where it was: what it missed is caught up.
             if channel.take_resume_refused() && !std::mem::replace(&mut repaired, true) {
                 self.repair(None, &mut registration);
+            }
+            // A command, or a call above, met a lost sign-in or a challenge.
+            if let Some(closed) = self.closed() {
+                channel.terminate();
+                return self.closed_failure(closed);
             }
         }
     }
@@ -288,9 +354,13 @@ impl Live {
             if ctx.stopped() {
                 return Err(Failure::Dropped("stopped".to_owned()));
             }
+            if let Some(closed) = self.closed() {
+                return Err(self.closed_failure(closed));
+            }
             let pause = match channel::reconnect(&self.api, registration, crate::hub::now(), &self.watches, resume) {
                 Ok(reconnected) => {
                     self.save_cookies();
+                    self.reopen();
                     ctx.link(Link::Connected);
                     // A resumed stream misses nothing (live findings 2, V10): no repair then.
                     let repair = resume.is_none() || reconnected.renewed;
@@ -299,8 +369,7 @@ impl Live {
                     }
                     return Ok((reconnected.channel, repair));
                 }
-                Err(CallError::SignedOut(why)) => return Err(Failure::SignedOut(why)),
-                Err(CallError::NeedsAttention(why)) => return Err(self.attention(&why)),
+                Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return Err(self.failure(err)),
                 Err(CallError::Limited { retry_after }) => retry_after.max(wait),
                 Err(err) => {
                     tracing::info!("googlechat: reconnecting failed: {}", super::net::redact(&format!("{err:?}")));
@@ -325,6 +394,9 @@ impl Live {
     /// conversation's newest page instead (rules 4 and 5: no crawl).
     fn repair(&self, world: Option<&str>, registration: &mut Registration) {
         let ctx = &self.ctx;
+        if self.closed().is_some() {
+            return;
+        }
         let open = ctx
             .watching()
             .conversation
@@ -350,6 +422,7 @@ impl Live {
                 listed
             }
             Err(err) => {
+                self.close(&err);
                 tracing::info!("googlechat: the listing after a new session failed: {}", super::net::redact(&format!("{err:?}")));
                 sync::queue_open(ctx, open.as_deref());
                 return;
@@ -390,6 +463,7 @@ impl Live {
         let reply = match text.and_then(|text| arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))) {
             Ok(reply) => reply,
             Err(err) => {
+                self.close(&err);
                 tracing::info!("googlechat: {method} failed: {}", super::net::redact(&format!("{err:?}")));
                 return false;
             }
@@ -410,7 +484,7 @@ impl Live {
     /// Google wants the user in a browser first. Said on the account, and nothing more is tried
     /// until tinyclient restarts or the account is signed in again (no retry, rule 9).
     fn attention(&self, why: &str) -> Failure {
-        self.ctx.attention(why);
+        self.close(&CallError::NeedsAttention(why.to_owned()));
         self.ctx.link(Link::Offline);
         while !self.ctx.pause(Duration::from_secs(24 * 3600)) {}
         Failure::Dropped("stopped".to_owned())
@@ -419,7 +493,10 @@ impl Live {
     fn failure(&self, err: CallError) -> Failure {
         self.save_cookies();
         match err {
-            CallError::SignedOut(why) => Failure::SignedOut(why),
+            CallError::SignedOut(why) => {
+                self.close(&CallError::SignedOut(why.clone()));
+                Failure::SignedOut(why)
+            }
             CallError::NeedsAttention(why) => self.attention(&why),
             CallError::Limited { retry_after } => {
                 if self.ctx.pause(retry_after) {
@@ -501,6 +578,9 @@ impl Live {
     /// A message came for a conversation the tree does not hold (one started elsewhere): one
     /// listing refresh, once per conversation. True when the conversation is now known.
     fn ask_listing_for(&self, id: &str) -> bool {
+        if self.closed().is_some() {
+            return false;
+        }
         {
             let mut held = self.held();
             if held.unknown.len() >= HELD_MOST || !held.unknown.insert(id.to_owned()) {
@@ -509,7 +589,10 @@ impl Live {
         }
         match sync::listing(&self.api, &self.ctx, None) {
             Ok(listed) => self.take_listing(listed),
-            Err(err) => tracing::info!("googlechat: the listing for a new conversation failed: {}", super::net::redact(&format!("{err:?}"))),
+            Err(err) => {
+                self.close(&err);
+                tracing::info!("googlechat: the listing for a new conversation failed: {}", super::net::redact(&format!("{err:?}")));
+            }
         }
         self.save_cookies();
         self.ctx.known(id).ok().flatten().is_some()
@@ -539,9 +622,31 @@ impl Live {
 
     // The command thread.
 
+    /// The command thread's backfill: the newest page, unless the account is closed.
+    fn backfill(&self, conversation_id: &str) {
+        match self.closed() {
+            Some(closed) => tracing::info!("googlechat: no page asked for: {}", closed.words()),
+            None => self.report(self.newest_page(conversation_id)),
+        }
+    }
+
     fn serve(&self, command: Command) {
+        // Once Google signed the account out or asked for a browser, a command that would call
+        // Google answers at once in words and calls nothing (rules 8 and 9).
+        let command = match self.closed() {
+            Some(closed) => match command {
+                Command::Send { conversation_id, client_id, .. } => {
+                    return self.ctx.sent(&conversation_id, &client_id, Err(closed.words().to_owned()));
+                }
+                Command::Backfill(_) | Command::Warm(_) | Command::History { .. } | Command::Previews(_) | Command::MarkRead { .. } | Command::AckBulk { .. } => {
+                    return tracing::info!("googlechat: a command was not sent: {}", closed.words());
+                }
+                other => other,
+            },
+            None => command,
+        };
         match command {
-            Command::Backfill(id) | Command::Warm(id) => self.report(self.newest_page(&id)),
+            Command::Backfill(id) | Command::Warm(id) => self.backfill(&id),
             Command::History { conversation_id, before } => self.report(self.older_page(&conversation_id, &before)),
             Command::Previews(ids) => self.previews(&ids),
             // The tree came with the page at connect, and a lost session lists again.
@@ -558,13 +663,19 @@ impl Live {
                         }
                         Ok(message)
                     }
-                    Err(err) => Err(words(&err)),
+                    Err(err) => {
+                        self.close(&err);
+                        Err(words(&err))
+                    }
                 };
                 self.ctx.sent(&conversation_id, &client_id, sent);
             }
             Command::MarkRead { conversation_id, message_id } => self.report(self.mark_read(&conversation_id, &message_id)),
             Command::AckBulk { reads } => {
                 for (conversation_id, message_id) in reads {
+                    if self.closed().is_some() {
+                        break;
+                    }
                     self.report(self.mark_read(&conversation_id, &message_id));
                 }
             }
@@ -578,10 +689,12 @@ impl Live {
         }
     }
 
-    /// A command's failure is logged; a lost sign-in shows on the socket thread's next call.
+    /// A command's failure is logged. A lost sign-in or a challenge closes the account for both
+    /// threads; the socket thread ends its session when it next wakes.
     fn report(&self, result: Result<(), CallError>) {
         self.save_cookies();
         if let Err(err) = result {
+            self.close(&err);
             tracing::info!("googlechat: {}", super::net::redact(&format!("{err:?}")));
         }
     }
@@ -662,7 +775,7 @@ impl Live {
             .take(PREVIEWS_MOST)
             .collect();
         for (n, id) in wanted.into_iter().enumerate() {
-            if n > 0 && self.ctx.pause(PREVIEW_GAP) {
+            if n > 0 && (self.ctx.pause(PREVIEW_GAP) || self.closed().is_some()) {
                 return;
             }
             self.report(self.newest_page(id));
@@ -741,6 +854,5 @@ mod tests {
             let pause = jittered(RESTART_CEILING);
             assert!(pause >= RESTART_CEILING && pause <= RESTART_CEILING + RESTART_CEILING / 4);
         }
-        assert!(!SEND_HEARTBEAT);
     }
 }

@@ -1005,6 +1005,77 @@ fn a_sign_in_page_expires_the_account_and_a_challenge_asks_for_the_browser() {
     assert_eq!(world.fake.calls().len(), 1, "a challenge was retried (rule 9)");
 }
 
+/// The failed send of `client_id` in `conversation`, and its reason.
+fn failed_send(world: &World, conversation: &Key, client_id: &str) -> String {
+    world.until("the send to fail", || {
+        world.messages(conversation).into_iter().find_map(|message| match message.state {
+            SendState::Failed { reason } if message.client_id.as_deref() == Some(client_id) => Some(reason),
+            _ => None,
+        })
+    })
+}
+
+/// Asks for the page before the oldest stored message: the scroll-up, `Command::History`.
+fn scroll_up(world: &World, conversation: &Key) {
+    let oldest = world.messages(conversation).first().map(|message| message.id.clone()).expect("a stored message");
+    world.ask(Request::Messages { conversation: conversation.clone(), page: Page::Before { id: oldest }, limit: 100 });
+}
+
+#[test]
+fn a_lost_sign_in_on_a_command_stops_every_call_from_both_threads() {
+    let world = World::start();
+    world.ready();
+    let orchard = ours(ORCHARD);
+    world.until("Orchard's page", || Some(world.messages(&orchard)).filter(|messages| messages.len() == 3));
+    world.settled(Duration::from_secs(2));
+
+    // The scroll-up finds the sign-in gone.
+    world.fake.script("list_topics", Reply::error(401, 16));
+    let pages = world.fake.rpc("list_topics").len();
+    scroll_up(&world, &orchard);
+    world.until("the refused page", || (world.fake.rpc("list_topics").len() == pages + 1).then_some(()));
+    sleep(Duration::from_millis(300));
+    let rpcs = world.fake.rpcs().len();
+
+    // From now on a send, a scroll-up and a read mark answer at once and call nothing.
+    world.send(&orchard, "c-21", "Is anyone there?");
+    assert_eq!(failed_send(&world, &orchard, "c-21"), "Google Chat needs you to sign in again.");
+    scroll_up(&world, &orchard);
+    world.ask(Request::MarkRead { conversation: orchard.clone(), message_id: "fakeMsg0013".into() });
+
+    // The socket thread ends its session at its next wake: the account is expired.
+    world.fake.push_watermark();
+    world.until("the account to expire", || world.status().filter(|status| status.link == Link::Expired));
+    sleep(Duration::from_secs(2));
+    assert_eq!(world.fake.rpcs().len(), rpcs, "a call after the lost sign-in: {:?}", world.fake.rpcs().last().map(|call| call.path.clone()));
+    assert!(world.fake.rpc("create_topic").is_empty() && world.fake.rpc("mark_group_readstate").is_empty());
+}
+
+#[test]
+fn a_challenge_on_reconnect_stops_every_call_from_both_threads() {
+    let world = World::start();
+    world.ready();
+    let orchard = ours(ORCHARD);
+    world.until("Orchard's page", || Some(world.messages(&orchard)).filter(|messages| messages.len() == 3));
+    world.settled(Duration::from_secs(2));
+
+    // The session is lost and the ladder reaches a new page: Google wants the browser.
+    world.fake.set_page(FakePage::Challenge);
+    world.fake.refuse_choose_server(2);
+    world.fake.lose_session();
+    let status = world.until("the account to need the browser", || world.status().filter(|status| !status.required.is_empty()));
+    assert_ne!(status.link, Link::Connected);
+    let calls = world.fake.calls().len();
+
+    // chatd itself refuses a send while the account is offline; a scroll-up and a read mark
+    // reach the adapter, which calls nothing.
+    scroll_up(&world, &orchard);
+    world.ask(Request::MarkRead { conversation: orchard.clone(), message_id: "fakeMsg0013".into() });
+    sleep(Duration::from_secs(3));
+    assert_eq!(world.fake.calls().len(), calls, "a call after the challenge: {:?}", world.fake.calls().last().map(|call| call.path.clone()));
+    assert!(world.fake.rpc("create_topic").is_empty() && world.fake.rpc("mark_group_readstate").is_empty());
+}
+
 #[test]
 fn a_429_is_waited_out_once_and_a_second_is_given_up() {
     let world = World::start();
