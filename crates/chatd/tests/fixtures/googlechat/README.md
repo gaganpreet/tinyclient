@@ -1,0 +1,39 @@
+# Google Chat fixtures
+
+Hand-written. Shape from our capture, values invented.
+
+The shapes come from our own capture of the Chat web client (capture1: Firefox 158, desktop Linux,
+2026-11-11, research notes "live findings" V1-V16). No byte here was copied from that capture,
+which came from a real account. Every person, space, id, time, token and cookie is made up:
+
+| Invented | Value |
+| --- | --- |
+| Me | Sam Example, `100000000000000000001`, sam@example.invalid |
+| People | Ada Example `100000000000000000002`, Bo Example `100000000000000000003` |
+| Spaces | Fernhill Collective `AAAAfake01` (read), Orchard Notes `AAAAfake02` (2 unread), Quarry Reading Group `AAAAfakeN1` (invited, not joined) |
+| Direct messages | with Ada `AAAAfakeD1` (1 unread), with Bo `AAAAfakeH1` (hidden) |
+| Messages | `fakeMsg0001` and on: 11 characters, as the web client's ids are |
+| Times | microseconds from 2026-11-11 09:00 UTC (`1794387600000000`) |
+| Registration | id `00000000-0000-4000-8000-00000000fa4e`, handle `f00df00df00df00df00df00df00df00d`, key `fakeKEY0001` |
+| Tokens | XSRF `fakeXSRF0001` (+1 per page load), `gsessionid` `fakeGSESSION0001`, SID `fakeS001`; all made by the fake |
+
+| File | What it is | Shape from |
+| --- | --- | --- |
+| `bootstrap.html` | `GET /` signed in, trimmed to one `WIZ_global_data` (`SMqcke`, `S06Grb`, `qwAQke`, `cfb2h`, `WZsZ1e`, `FdrFJe`) and two `AF_initDataCallback` blocks. The fake fills `{{XSRF}}`, `{{ACCOUNT}}` and `{{DS0}}` | V1 |
+| `world.json` | The `dfe.w.pw` listing inside `ds:0` (and the `paginated_world` reply): field 1 one `dfe.w.ws` section, 2 a token, 3 the user revision, 4 the flat list of entries. Entry: 1 conversation ref, 2 revision, 3 sort time, 4 read state (2 last read, 4 unread, 9 hidden at, 16 membership, 22 role), 5 name, 6 DM members, 20 naming users | V12, spec §6.1-6.2 |
+| `settings.json` | `dfe.uset.gus`, empty: the adapter does not read it | V1 |
+| `registration.json` | `dfe.cr.rr`: 1 `[uuid]`, 2 `[path, topics]`, 3 `[created s, ns]` (the fake writes the time the page is made in place of `{{CREATED_S}}`), 4 `[3600]`, 5 the 32-hex handle, 6 the key | V5 |
+| `topics.AAAAfake01.json` | `list_topics` reply (`dfe.t.lt`) for Fernhill: threads oldest first, one a system message (field 28 = 2) | V13a, spec §8.5 |
+| `topics.AAAAfake02.json` | the same for Orchard Notes, the last two unread | V13a |
+| `topics.AAAAfakeD1.json` | the same for the direct message with Ada | V13a |
+| `signin.html` | Google's sign-in page as the adapter sees it: `qwAQke` = `AccountsSignInUi` | V0, V1 |
+| `challenge.html` | A verify-it's-you page: no `WIZ_global_data` | design §3.3 item 3 |
+
+What the fake (`tests/support/googlechat_fake.rs`) builds in code instead of reading from a file,
+because it depends on the request: the `create_topic`, `mark_group_readstate` and `chooseServer`
+replies, the channel's frames, and the binary event envelopes (base64 inside the frame, payloads at
+field 8 with the kind at payload field 12, V8 and V22).
+
+Where the capture did not show a shape, the fake's choice is marked `[U]` in its source: how
+`ds:0` nests its three results, the body of a lost session (400 `Unknown SID`), a refused
+chooseServer, a 429, and the `["noop"]` frame.

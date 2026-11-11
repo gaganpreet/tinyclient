@@ -1,0 +1,971 @@
+//! Runs the real chatd against a local fake of chat.google.com and asks it, over its own socket,
+//! what the shell would ask (design-v2 §6.2).
+//!
+//! The fake (`support/googlechat_fake.rs`) is one HTTP server on localhost standing in for the
+//! bootstrap page, the `/u/0/api/` RPCs and the `/punctual/` realtime channel. It answers from
+//! the invented payloads in `fixtures/googlechat/`, records every request, and pushes events
+//! when a test tells it to. Nothing here reaches Google, the keychain or the real support
+//! directory.
+//!
+//! The adapter is not joined yet (step G of the design), so every test that starts chatd is
+//! ignored until then. The tests at the top check the fake itself and run now.
+//!
+//! What this proves is that the adapter does what its notes say against payloads shaped like our
+//! own capture of the web client. It proves nothing about Google Chat itself.
+
+#[path = "support/googlechat_fake.rs"]
+mod fake;
+
+use fake::{field, int, Fake, Page as FakePage, Poll, Push, Reply, ADA, BO, DM_ADA, FERNHILL, HANDLE, HIDDEN, INVITED, KEY, LOCALE, ME, ME_NAME, ORCHARD, REGISTRATION};
+use protocol::{
+    read_frame, write_frame, AccountKey, ChatStream, Conversation, ConversationKind, Key, Link, Message, Network, Page, Request, Response,
+    SendState, SignInInput, SignInStep,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+fn agent() -> &'static str {
+    chatd::adapters::net::browser()
+}
+
+/// The `Cookie` header a browser sends with the invented cookie set.
+fn cookie_header() -> String {
+    fake::COOKIES.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("; ")
+}
+
+// The fake on its own: these run now, with no adapter.
+
+/// The JSON value that starts right after `data:` in the page's `ds:0` block.
+fn ds0(page: &str) -> Value {
+    let block = &page[page.find("key: 'ds:0'").expect("a ds:0 block")..];
+    let data = &block[block.find("data:").unwrap() + "data:".len()..];
+    serde_json::Deserializer::from_str(data).into_iter::<Value>().next().unwrap().unwrap()
+}
+
+#[test]
+fn the_fake_page_holds_the_tokens_the_listing_and_the_registration() {
+    let fake = Fake::start();
+    let cookies = cookie_header();
+
+    // No cookies: Google's sign-in page.
+    let signed_out = fake::request(&fake.base, "GET", "/", &[], "");
+    assert_eq!(signed_out.status, 200);
+    assert!(signed_out.body.contains(r#""qwAQke":"AccountsSignInUi""#));
+
+    let page = fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "");
+    assert_eq!(page.status, 200);
+    for wanted in [r#""SMqcke":"fakeXSRF0001""#, &format!(r#""S06Grb":"{ME}""#), r#""qwAQke":"DynamiteWebUi""#, "window.WIZ_global_data"] {
+        assert!(page.body.contains(wanted), "the page lacks {wanted}");
+    }
+    let data = ds0(&page.body);
+    let tags: Vec<&str> = data.as_array().unwrap().iter().map(|item| item[0].as_str().unwrap()).collect();
+    assert_eq!(tags, ["dfe.w.pw", "dfe.uset.gus", "dfe.cr.rr"]);
+
+    // The listing: every conversation, at field 4.
+    let entries = field(&data[0], 4).unwrap().as_array().unwrap();
+    let ids: Vec<String> = entries.iter().map(|entry| fake::conversation_id(field(entry, 1).unwrap()).unwrap()).collect();
+    assert_eq!(ids, fake::CONVERSATIONS);
+    let unread = |entry: &Value| field(entry, 4).and_then(|state| field(state, 4)).and_then(int);
+    assert_eq!(entries.iter().map(unread).collect::<Vec<_>>(), [Some(1), Some(2), Some(0), Some(0), Some(0)]);
+
+    // The registration, in the order V5 gives, made just now and living an hour.
+    let registration = &data[2];
+    assert_eq!(field(registration, 1).unwrap(), &json!([REGISTRATION]));
+    assert_eq!(field(registration, 2).unwrap()[0], "/punctual/prod-dynamite-prod-04-us/user-targeted-changes");
+    let created = int(&field(registration, 3).unwrap()[0]).unwrap();
+    assert!((fake::now_us() / 1_000_000 - created).abs() < 60);
+    assert_eq!(field(registration, 4).unwrap(), &json!([3600]));
+    assert_eq!((field(registration, 5).unwrap(), field(registration, 6).unwrap()), (&json!(HANDLE), &json!(KEY)));
+
+    // Each page load is a new token.
+    let again = fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "");
+    assert!(again.body.contains(r#""SMqcke":"fakeXSRF0002""#));
+
+    fake.set_page(FakePage::Challenge);
+    let challenge = fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "");
+    assert!(!challenge.body.contains("WIZ_global_data"));
+    fake.set_page(FakePage::SignIn);
+    assert!(fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "").body.contains("AccountsSignInUi"));
+    assert_eq!(fake.bootstraps().len(), 5, "every page load is recorded");
+}
+
+/// A `list_topics` request in the captured form (V13a), with the header as a trailing object.
+fn list_topics_body(conversation: &str) -> String {
+    let header = json!(["0", 3, 1, LOCALE, []]);
+    let flags = if fake::is_direct(conversation) { json!([3, 4]) } else { json!([3, 1, 4]) };
+    let size = if fake::is_direct(conversation) { 40 } else { 32 };
+    json!([null, size, null, [null, null, null, null, ["1"]], flags, 1000, 20, fake::conversation_ref(conversation), ["1"], ["1"], {"100": header}]).to_string()
+}
+
+/// The JSON after `)]}'` and its newline.
+fn reply_json(body: &str) -> Value {
+    let text = body.strip_prefix(")]}'\n").expect("a reply starts with )]}'");
+    serde_json::from_str(text).unwrap()
+}
+
+#[test]
+fn the_fake_answers_rpcs_as_tagged_arrays_and_refuses_a_wrong_token() {
+    let fake = Fake::start();
+    let cookies = cookie_header();
+    fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "");
+    let call = |method: &str, c: u32, token: &str, body: &str| {
+        let headers = [("Cookie", cookies.as_str()), ("X-Framework-Xsrf-Token", token), ("Content-Type", "application/json")];
+        fake::request(&fake.base, "POST", &format!("/u/0/api/{method}?c={c}"), &headers, body)
+    };
+
+    let topics = call("list_topics", 1, "fakeXSRF0001", &list_topics_body(DM_ADA));
+    assert_eq!(topics.status, 200);
+    let reply = reply_json(&topics.body);
+    assert_eq!(reply[0][0], "dfe.t.lt");
+    let threads = field(&reply[0], 1).unwrap().as_array().unwrap();
+    let times: Vec<i64> = threads.iter().map(|thread| int(field(thread, 2).unwrap()).unwrap()).collect();
+    assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "threads come oldest first (V13a)");
+    let recorded = fake.rpc("list_topics");
+    assert_eq!((recorded[0].counter(), recorded[0].conversation().as_deref()), (Some(1), Some(DM_ADA)));
+    assert_eq!(recorded[0].request_header().unwrap()[3], LOCALE);
+
+    // A stale token is refused as the web client sees an error: `er`, 403 at field 5, 7 at 9.
+    let refused = call("list_topics", 2, "fakeXSRF0099", &list_topics_body(DM_ADA));
+    assert_eq!(refused.status, 403);
+    let er = reply_json(&refused.body);
+    assert_eq!((er[0][0].as_str(), field(&er[0], 5).and_then(int), field(&er[0], 9).and_then(int)), (Some("er"), Some(403), Some(7)));
+    assert_eq!(call("no_such_call", 3, "fakeXSRF0001", "[]").status, 404);
+
+    // Scripted answers come first, once each.
+    fake.script("list_topics", Reply::too_many(2));
+    let limited = call("list_topics", 4, "fakeXSRF0001", &list_topics_body(ORCHARD));
+    assert_eq!((limited.status, limited.header("retry-after")), (429, Some("2")));
+    assert_eq!(call("list_topics", 5, "fakeXSRF0001", &list_topics_body(ORCHARD)).status, 200);
+
+    // create_topic: field 7 names the message and the thread (V16).
+    let body = json!([null, "Bring a flask.", null, null, [[FERNHILL]], [1], "fakeCli0001", true, [1], null, {"100": ["123", 3, 1, LOCALE, []]}]);
+    let created = reply_json(&call("create_topic", 6, "fakeXSRF0001", &body.to_string()).body);
+    assert_eq!(created[0][0], "dfe.t.ct");
+    let thread = field(&created[0], 1).unwrap();
+    assert_eq!(field(field(thread, 1).unwrap(), 2).unwrap(), "fakeCli0001");
+    let message = &field(thread, 7).unwrap()[0];
+    assert_eq!((field(message, 10).unwrap(), field(message, 14).unwrap()), (&json!("Bring a flask."), &json!("fakeCli0001")));
+
+    // Set-Cookie rides on the next reply under a prefix, once.
+    fake.set_cookie_once("/u/0/api/", &["SIDCC=fakeSIDCC0002; Domain=.google.com; Path=/; Secure"]);
+    let rotated = call("mark_group_readstate", 7, "fakeXSRF0001", &json!([[[FERNHILL]], "1794388680000000"]).to_string());
+    assert_eq!(rotated.header("set-cookie"), Some("SIDCC=fakeSIDCC0002; Domain=.google.com; Path=/; Secure"));
+    assert_eq!(reply_json(&rotated.body)[0][0], "dfe.rs.mgrs");
+    assert!(call("heartbeat", 8, "fakeXSRF0001", "[]").header("set-cookie").is_none());
+}
+
+#[test]
+fn the_fake_channel_hands_out_a_session_and_frames_what_it_pushes() {
+    let fake = Fake::start();
+    let cookies = cookie_header();
+    fake::request(&fake.base, "GET", "/", &[("Cookie", &cookies)], "");
+    let choose = format!("{}?key={KEY}", fake::choose_server_path());
+    let body = format!(r#"[[null,null,null,[9,5],null,[["user-targeted-changes"],[null,1],[[["userTargeted"],["{HANDLE}"],["events"]]]]],null,null,0,0]"#);
+    assert_eq!(fake::request(&fake.base, "POST", &format!("{}?key=wrong", fake::choose_server_path()), &[], &body).status, 400);
+    let chosen: Value = serde_json::from_str(&fake::request(&fake.base, "POST", &choose, &[("Cookie", &cookies)], &body).body).unwrap();
+    assert_eq!(chosen[0], "fakeGSESSION0001");
+
+    // The init POST: the first watch rides in the form, the SID comes back framed (V6).
+    let watch = format!(r#"[[["7",["1794387600000000",null,null,[9,5],null,[["user-targeted-changes"],[1],[[["userTargeted"],["{HANDLE}"],["events"]]]],null,1,1]]]]"#);
+    let form = format!("count=1&ofs=0&req0___data__={}", watch.replace('"', "%22").replace(',', "%2C").replace('[', "%5B").replace(']', "%5D"));
+    let channel = fake::channel_path();
+    let init = fake::request(&fake.base, "POST", &format!("{channel}?VER=8&gsessionid=fakeGSESSION0001&key={KEY}&RID=12345&CVER=22&zx=abc&t=1"), &[], &form);
+    let (length, json) = init.body.split_once('\n').unwrap();
+    assert_eq!(length.parse::<usize>().unwrap(), json.len());
+    assert_eq!(serde_json::from_str::<Value>(json).unwrap(), json!([[0, ["c", "fakeS001", "", 8, 15, 30000]]]));
+
+    // The long poll: the frame at id 1, the watch accepted, then whatever is pushed.
+    let target = |aid: u64| format!("{channel}?VER=8&gsessionid=fakeGSESSION0001&key={KEY}&RID=rpc&SID=fakeS001&AID={aid}&CI=0&TYPE=xmlhttp&zx=def&t=1");
+    let mut poll = Poll::open(&fake.base, &target(0), &[]);
+    assert_eq!(poll.status, 200);
+    assert_eq!(poll.next().unwrap()[0][0], 1);
+    let accepted = poll.next().unwrap();
+    assert_eq!((accepted[0][0].as_u64(), accepted[0][1].pointer("/0/0/0/0").and_then(Value::as_str)), (Some(2), Some("7")));
+
+    fake.push_message(ORCHARD, "fakeMsg0101", ADA, "New beds arrive Tuesday.");
+    let event = poll.next().unwrap();
+    assert_eq!(event[0][0], 3);
+    assert_eq!(event[0][1].pointer("/0/0/0/0").and_then(Value::as_str), Some("7"), "the event is on the events watch");
+    let envelope = fake::read_proto(&fake::event_envelope(&event[0][1]).unwrap()).unwrap();
+    assert!(fake::proto_bytes(&envelope, 3).is_none() && fake::proto_bytes(&envelope, 4).is_none(), "payloads only at 8 (V22)");
+    let payload = fake::read_proto(&fake::proto_bytes(&envelope, 8).unwrap()).unwrap();
+    assert_eq!(fake::proto_varint(&payload, 12), Some(6));
+    let posted = fake::read_proto(&fake::proto_bytes(&payload, 6).unwrap()).unwrap();
+    let message = fake::read_proto(&fake::proto_bytes(&posted, 1).unwrap()).unwrap();
+    assert_eq!(fake::proto_bytes(&message, 10).unwrap(), b"New beds arrive Tuesday.");
+    assert_eq!(fake::proto_bytes(&message, 14).unwrap(), b"fakeMsg0101");
+
+    // A frame split across chunks reads whole; a noop is a frame like any other.
+    fake.push_message_split(FERNHILL, "fakeMsg0102", BO, "Split in two.");
+    assert_eq!(poll.next().unwrap()[0][0], 4);
+    fake.push_noop();
+    assert_eq!(poll.next().unwrap(), json!([[5, ["noop"]]]));
+    assert_eq!((fake.aid(), fake.open_polls()), (5, 1));
+
+    // A forward POST is answered with the last array id.
+    let forward = fake::request(&fake.base, "POST", &format!("{channel}?VER=8&gsessionid=fakeGSESSION0001&key={KEY}&SID=fakeS001&RID=12346&AID=5&zx=x&t=1"), &[], "count=0&ofs=1");
+    assert_eq!(forward.body, "7\n[1,5,7]");
+
+    // A clean end, then a new poll on the same session picks up what was pushed meanwhile.
+    fake.end_poll();
+    assert!(poll.next().is_none());
+    fake.push_noop();
+    let mut again = Poll::open(&fake.base, &target(5), &[]);
+    assert_eq!(again.next().unwrap(), json!([[6, ["noop"]]]));
+
+    // A lost session: the poll ends, and the next one with that SID is refused.
+    fake.lose_session();
+    assert!(again.next().is_none());
+    assert_eq!(Poll::open(&fake.base, &target(6), &[]).status, 400);
+    assert_eq!((fake.polls().len(), fake.inits().len(), fake.choose_servers().len()), (3, 1, 2));
+    let first = &fake.polls()[0];
+    assert_eq!((first.param("RID").as_deref(), first.param("SID").as_deref()), (Some("rpc"), Some("fakeS001")));
+}
+
+/// Every file in `fixtures/googlechat/`, with its name.
+fn fixture_files() -> Vec<(String, String)> {
+    let dir = format!("{}/tests/fixtures/googlechat", env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<(String, String)> = std::fs::read_dir(dir).unwrap().flatten()
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(entry.path()).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Runs of `wanted(char)` characters exactly `length` long.
+fn runs(text: &str, length: usize, wanted: impl Fn(char) -> bool) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut run = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if wanted(c) {
+            run.push(c);
+        } else {
+            if run.len() == length {
+                found.push(run.clone());
+            }
+            run.clear();
+        }
+    }
+    found
+}
+
+#[test]
+fn the_fixtures_hold_only_invented_values_and_the_readme_names_each() {
+    let files = fixture_files();
+    let readme = &files.iter().find(|(name, _)| name == "README.md").expect("a README").1;
+    for (name, text) in &files {
+        if name != "README.md" {
+            assert!(readme.contains(&format!("`{name}`")), "the README does not say what {name} is");
+        }
+        // The checks design-v2 §6.1 asks of fixtures.
+        for domain in ["@gmail.com", "@google.com", "@googlemail.com"] {
+            assert!(!text.contains(domain), "{name} holds an address at {domain}");
+        }
+        for id in runs(text, 21, |c| c.is_ascii_digit()) {
+            assert!([ME, ADA, BO].contains(&id.as_str()), "{name} holds an account id that is not one of ours: {id}");
+        }
+        for hex in runs(text, 32, |c| c.is_ascii_hexdigit()) {
+            assert_eq!(hex, HANDLE, "{name} holds a 32-hex value that is not the fake handle");
+        }
+        for id in runs(text, 10, |c| c.is_ascii_alphanumeric()).iter().filter(|id| id.starts_with("AAAA")) {
+            assert!(id.contains("fake"), "{name} holds a conversation id that is not marked fake: {id}");
+        }
+        assert!(!text.contains("SID=") || text.contains("SID=fake"), "{name} holds a cookie value that is not fake");
+    }
+}
+
+// The adapter through chatd's socket. Ignored until step G joins the adapter.
+
+fn key(id: &str) -> Key {
+    Key { network: Network::GoogleChat, account: ME.to_owned(), id: id.to_owned() }
+}
+
+/// Our id for a space (`s.<id>`) or a direct message (`d.<id>`), design §2.
+fn ours(id: &str) -> Key {
+    key(&format!("{}.{id}", if fake::is_direct(id) { "d" } else { "s" }))
+}
+
+fn account() -> AccountKey {
+    AccountKey { network: Network::GoogleChat, account: ME.to_owned() }
+}
+
+/// A fake Google Chat and a chatd in a scratch directory, signed in to it (or not).
+struct World {
+    fake: Arc<Fake>,
+    child: Child,
+    dir: PathBuf,
+}
+
+impl World {
+    fn start() -> World {
+        World::with(Some(fake::session_json(agent())), &[])
+    }
+
+    fn with(session: Option<String>, vars: &[(&str, &str)]) -> World {
+        World::on(Fake::start(), session, vars)
+    }
+
+    fn on(fake: Arc<Fake>, session: Option<String>, vars: &[(&str, &str)]) -> World {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        // Short path: a unix socket address holds about 100 bytes.
+        let dir = std::path::absolute(format!("/tmp/tinyclient-gchat-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = std::fs::File::create(dir.join("stderr.log")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_chatd"));
+        command
+            .env("TINYCLIENT_DIR", &dir)
+            .env("TINYCLIENT_GOOGLECHAT_API", &fake.base)
+            .env("TINYCLIENT_GOOGLECHAT_MEDIA", &fake.base)
+            .env("TINYCLIENT_MEDIA_HOSTS", "127.0.0.1")
+            // [proposed] A shorter silence deadline for the long poll (design §5.3 point 8: 60 s).
+            // A glue that does not read it still passes, only slower.
+            .env("TINYCLIENT_GOOGLECHAT_QUIET_MS", "3000")
+            .env_remove("TINYCLIENT_SESSION_GOOGLECHAT");
+        for network in Network::ALL {
+            command.env_remove(format!("TINYCLIENT_SESSION_{}", network.slug().to_uppercase()));
+        }
+        if let Some(session) = session {
+            command.env("TINYCLIENT_SESSION_GOOGLECHAT", session);
+        }
+        for (name, value) in vars {
+            command.env(name, value);
+        }
+        let child = command.stderr(Stdio::from(log)).spawn().unwrap();
+        let world = World { fake, child, dir };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ChatStream::connect(&world.dir.join("chat.sock")).is_err() {
+            assert!(Instant::now() < deadline, "chatd did not open its socket");
+            sleep(Duration::from_millis(10));
+        }
+        world
+    }
+
+    fn ask(&self, request: Request) -> Response {
+        let mut stream = ChatStream::connect(&self.dir.join("chat.sock")).unwrap();
+        write_frame(&mut stream, &request).unwrap();
+        read_frame(&mut stream).unwrap()
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.dir.join("stderr.log")).unwrap_or_default()
+    }
+
+    /// Asks again until `look` finds what it is waiting for.
+    fn until<T>(&self, what: &str, look: impl FnMut() -> Option<T>) -> T {
+        self.within(Duration::from_secs(20), what, look)
+    }
+
+    fn within<T>(&self, limit: Duration, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            if Instant::now() > deadline {
+                let asked: Vec<String> = self.fake.calls().iter().map(|call| format!("{} {}?{}", call.method, call.path, call.query)).collect();
+                panic!("waited {limit:?} for {what}; Google Chat was asked: {asked:#?}\nchatd said:\n{}", self.stderr());
+            }
+            sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn status(&self) -> Option<protocol::AccountStatus> {
+        match self.ask(Request::Status) {
+            Response::Status { accounts, .. } => accounts.into_iter().find(|status| status.key == account()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn conversation(&self, conversation: &Key) -> Option<Conversation> {
+        match self.ask(Request::Conversation { conversation: conversation.clone() }) {
+            Response::Conversation { conversation } => Some(conversation),
+            _ => None,
+        }
+    }
+
+    fn messages(&self, conversation: &Key) -> Vec<Message> {
+        match self.ask(Request::Messages { conversation: conversation.clone(), page: Page::Newest, limit: 100 }) {
+            Response::Messages { messages, .. } => messages,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Connected, with the listing written and the long poll open.
+    fn ready(&self) {
+        self.until("Google Chat to connect", || self.status().filter(|status| status.link == Link::Connected));
+        self.until("the listing", || self.conversation(&ours(ORCHARD)));
+        self.until("the long poll", || self.fake.polling().then_some(()));
+    }
+
+    /// Waits until no RPC has come for `quiet`, so the warms at connect are done.
+    fn settled(&self, quiet: Duration) {
+        let mut seen = self.fake.rpcs().len();
+        let mut since = Instant::now();
+        self.until("the calls at connect to end", || {
+            let now = self.fake.rpcs().len();
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+            (since.elapsed() >= quiet).then_some(())
+        });
+    }
+
+    fn send(&self, conversation: &Key, client_id: &str, text: &str) -> Message {
+        let asked = Request::Send { conversation: conversation.clone(), client_id: client_id.to_owned(), text: text.to_owned(), reply_to: None, with: Default::default() };
+        match self.ask(asked) {
+            Response::Sent { message } => message,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn sign_in(&self, input: Option<SignInInput>) -> SignInStep {
+        let request = match input {
+            None => Request::SignInBegin { network: Network::GoogleChat },
+            Some(input) => Request::SignInAnswer { network: Network::GoogleChat, input },
+        };
+        match self.ask(request) {
+            Response::SignIn { network: Network::GoogleChat, step } => step,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The session chatd saved in the scratch directory.
+    fn saved(&self) -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(self.dir.join("session.googlechat")).ok()?).ok()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// An 11-character id from `[A-Za-z0-9_-]`, as the web client makes for `create_topic` (V16).
+fn is_client_id(id: &str) -> bool {
+    id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn connecting_lists_the_conversations_from_the_page_and_opens_one_long_poll() {
+    let world = World::start();
+    world.ready();
+
+    let status = world.status().unwrap();
+    assert_eq!((status.name.as_str(), status.me.as_str(), status.link), (ME_NAME, ME, Link::Connected));
+
+    // The tree comes from the inline listing: no listing call at all (design §5.7).
+    let row = |id: &str| world.conversation(&ours(id));
+    let ada = world.until("the direct message", || row(DM_ADA));
+    assert_eq!((ada.kind, ada.title.as_str(), ada.unread), (ConversationKind::Direct, "Ada Example", 1));
+    let orchard = row(ORCHARD).unwrap();
+    assert_eq!((orchard.title.as_str(), orchard.unread), ("Orchard Notes", 2));
+    assert_ne!(orchard.kind, ConversationKind::Direct);
+    let fernhill = row(FERNHILL).unwrap();
+    assert_eq!((fernhill.title.as_str(), fernhill.unread), ("Fernhill Collective", 0));
+    // Hidden and not joined are left out (design §3.4 U5).
+    assert!(row(HIDDEN).is_none_or(|row| row.hidden), "the hidden direct message is shown");
+    assert!(row(INVITED).is_none(), "a space I have not joined is listed");
+    assert!(world.fake.rpc("paginated_world").is_empty(), "the listing was asked for although the page had it");
+
+    // Connecting is one page, one chooseServer, one init and one long poll; nothing else on
+    // the channel, and no heartbeat (design §5.5).
+    let calls = world.fake.calls();
+    assert_eq!(world.fake.bootstraps().len(), 1);
+    assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len()), (1, 1));
+    assert!(world.fake.forwards().is_empty(), "a watch was added beyond the events watch");
+    assert!(world.fake.rpc("heartbeat").is_empty());
+    assert!(world.fake.rpc("get_self_user_status").is_empty(), "who I am is on the page (V1)");
+    assert_eq!(world.fake.open_polls(), 1);
+    // At most five warms, each for an unread conversation.
+    let warmed: Vec<String> = world.fake.rpc("list_topics").iter().filter_map(|call| call.conversation()).collect();
+    assert!(warmed.len() <= 5 && warmed.iter().all(|id| id == DM_ADA || id == ORCHARD), "warmed {warmed:?}");
+
+    for call in &calls {
+        assert_eq!(call.header("user-agent"), Some(agent()), "{} was asked as another browser", call.path);
+        assert!(call.header("authorization").is_none() && call.header("x-goog-authuser").is_none_or(|user| user == "0"));
+    }
+    let page = &world.fake.bootstraps()[0];
+    assert!(page.query.is_empty(), "the bootstrap has no query (V1)");
+    assert_eq!(page.header("cookie").unwrap().split("; ").count(), fake::COOKIES.len(), "every cookie is sent");
+
+    // chooseServer and init carry the registration's key and handle (V5, V6), no XSRF.
+    let chosen = &world.fake.choose_servers()[0];
+    assert_eq!(chosen.param("key").as_deref(), Some(KEY));
+    assert!(chosen.header("content-type").is_some_and(|kind| kind.starts_with("application/json+protobuf")));
+    assert!(chosen.header("x-framework-xsrf-token").is_none());
+    let body = chosen.json();
+    assert_eq!(field(&body, 1).and_then(|request| field(request, 4)), Some(&json!([9, 5])));
+    assert!(chosen.body.contains(HANDLE) && chosen.body.contains("user-targeted-changes"));
+    let init = &world.fake.inits()[0];
+    assert_eq!((init.param("VER").as_deref(), init.param("CVER").as_deref(), init.param("gsessionid").as_deref()), (Some("8"), Some("22"), Some("fakeGSESSION0001")));
+    assert!(init.param("RID").and_then(|rid| rid.parse::<u32>().ok()).is_some_and(|rid| (10_000..100_000).contains(&rid)));
+    assert_eq!(init.header("x-webchannel-content-type"), Some("application/json+protobuf"));
+    let form = init.form();
+    assert_eq!((form.get("count").map(String::as_str), form.get("ofs").map(String::as_str)), (Some("1"), Some("0")));
+    let watch = &form["req0___data__"];
+    assert!(watch.contains(HANDLE) && watch.contains("userTargeted") && watch.contains("events") && watch.contains("[9,5]"), "{watch}");
+    let poll = &world.fake.polls()[0];
+    assert_eq!((poll.param("RID").as_deref(), poll.param("SID").as_deref(), poll.param("CI").as_deref()), (Some("rpc"), Some("fakeS001"), Some("0")));
+    assert!(poll.header("x-framework-xsrf-token").is_none());
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn every_rpc_counts_up_carries_the_token_and_the_header_and_names_its_conversation() {
+    let world = World::start();
+    world.ready();
+    world.until("the direct message's history", || Some(world.messages(&ours(FERNHILL))).filter(|messages| !messages.is_empty()));
+    world.send(&ours(FERNHILL), "c-1", "See you at ten.");
+    world.until("the send", || world.fake.rpc("create_topic").pop());
+    world.settled(Duration::from_secs(1));
+
+    let rpcs = world.fake.rpcs();
+    assert!(!rpcs.is_empty());
+    // `c` is 1, 2, 3... per bootstrap, shared by both threads (V3).
+    let mut counters: Vec<u32> = rpcs.iter().map(|call| call.counter().expect("every call has c")).collect();
+    counters.sort();
+    assert_eq!(counters, (1..=rpcs.len() as u32).collect::<Vec<_>>());
+    for call in &rpcs {
+        let method = call.rpc().unwrap();
+        assert_eq!(call.method, "POST");
+        assert_eq!(call.header("x-framework-xsrf-token"), Some("fakeXSRF0001"), "{method}");
+        assert!(call.header("content-type").is_some_and(|kind| kind.starts_with("application/json")), "{method}");
+        // Google's own origin, or the fake's when the adapter writes the moved base [U].
+        let origins = ["https://chat.google.com".to_owned(), world.fake.base.clone()];
+        assert!(call.header("origin").is_some_and(|origin| origins.iter().any(|known| known == origin)), "{method}: origin");
+        assert!(call.header("referer").is_some_and(|referer| origins.iter().any(|known| referer == format!("{known}/"))), "{method}: referer");
+        assert_eq!(call.header("accept-language"), Some(LOCALE));
+        assert!(call.header("x-goog-encode-response-if-executable").is_none() && call.param("alt").is_none() && call.param("key").is_none());
+        // The header: [trace, 3, 1, locale, capabilities] (V3); a trace id only on writes.
+        let header = call.request_header().unwrap_or_else(|| panic!("{method} has no request header"));
+        assert_eq!((field(&header, 2).and_then(int), field(&header, 3).and_then(int), field(&header, 4)), (Some(3), Some(1), Some(&json!(LOCALE))), "{method}");
+        assert_eq!(field(&header, 5).and_then(Value::as_array).map(Vec::len), Some(78), "{method}: the capability array");
+        let trace = field(&header, 1).and_then(int).unwrap_or(0);
+        match method {
+            "create_topic" | "mark_group_readstate" => assert!(trace > 0, "{method} has no trace id"),
+            _ => assert_eq!(trace, 0, "{method} has a trace id"),
+        }
+        // `x-goog-chat-space-id` only on calls about one conversation, and it names that one.
+        match call.conversation() {
+            Some(id) => assert_eq!(call.header("x-goog-chat-space-id"), Some(id.as_str()), "{method}"),
+            None => assert!(call.header("x-goog-chat-space-id").is_none(), "{method}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn opening_a_conversation_asks_one_page_and_shows_it_oldest_first_without_system_lines() {
+    let world = World::start();
+    world.ready();
+    let fernhill = ours(FERNHILL);
+    let messages = world.until("Fernhill's newest page", || Some(world.messages(&fernhill)).filter(|messages| messages.len() >= 3));
+
+    let ids: Vec<&str> = messages.iter().map(|message| message.id.as_str()).collect();
+    assert_eq!(ids, ["fakeMsg0001", "fakeMsg0002", "fakeMsg0004"], "in order, without the system line");
+    assert_eq!(messages[0].text, "Morning, all. The seed swap is on Saturday.");
+    assert_eq!((messages[0].sender.id.as_str(), messages[0].outgoing), (ADA, false));
+    assert_eq!((messages[2].sender.id.as_str(), messages[2].outgoing), (ME, true));
+
+    let asked: Vec<fake::Call> = world.fake.rpc("list_topics").into_iter().filter(|call| call.conversation().as_deref() == Some(FERNHILL)).collect();
+    assert_eq!(asked.len(), 1, "one page");
+    let call = &asked[0];
+    // The captured fields (V13a): 2 page size, 4 the anchor at 4.5, 5 flags, 6 and 7, 8 the ref.
+    assert_eq!(call.field(2).and_then(|size| int(&size)), Some(32));
+    assert!(call.field(4).and_then(|anchor| field(&anchor, 5).cloned()).and_then(|time| time.as_array().and_then(|time| time.first().and_then(int))).is_some());
+    assert_eq!(call.field(5), Some(json!([3, 1, 4])));
+    assert_eq!((call.field(6).and_then(|n| int(&n)), call.field(7).and_then(|n| int(&n))), (Some(1000), Some(20)));
+    assert_eq!(call.field(8), Some(json!([[FERNHILL]])));
+    assert!(call.field(1).is_none() && call.field(3).is_none());
+
+    // A direct message asks 40 with its own flags.
+    world.until("Ada's page", || Some(world.messages(&ours(DM_ADA))).filter(|messages| messages.len() == 2));
+    let direct = world.fake.rpc("list_topics").into_iter().find(|call| call.conversation().as_deref() == Some(DM_ADA)).unwrap();
+    assert_eq!((direct.field(2).and_then(|size| int(&size)), direct.field(5)), (Some(40), Some(json!([3, 4]))));
+    assert_eq!(direct.field(8), Some(json!([null, null, [DM_ADA]])));
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_send_goes_as_create_topic_and_its_echo_on_the_stream_is_not_a_second_message() {
+    let world = World::start();
+    world.ready();
+    let fernhill = ours(FERNHILL);
+    world.until("Fernhill's page", || Some(world.messages(&fernhill)).filter(|messages| !messages.is_empty()));
+
+    let pending = world.send(&fernhill, "c-42", "Bringing the seed trays.");
+    assert!(matches!(pending.state, SendState::Pending), "{pending:?}");
+    let call = world.until("create_topic", || world.fake.rpc("create_topic").pop());
+    let id = call.field(7).and_then(|id| id.as_str().map(str::to_owned)).unwrap();
+    assert!(is_client_id(&id), "field 7 is not an 11-character id: {id}");
+    assert_eq!(call.field(2), Some(json!("Bringing the seed trays.")));
+    assert_eq!(call.field(5), Some(json!([[FERNHILL]])));
+    assert!(call.field(4).is_none(), "field 4 is not sent (V16)");
+    assert_eq!((call.field(6), call.field(9)), (Some(json!([1])), Some(json!([1]))));
+    assert!(call.field(8).is_some_and(|history| history == json!(true) || history == json!(1)));
+    assert_eq!(call.header("x-goog-chat-space-id"), Some(FERNHILL));
+
+    // The reply answers the send; the echo (same id, pushed by the fake) adds nothing.
+    let sent = world.until("the send to settle", || {
+        world.messages(&fernhill).into_iter().find(|message| message.client_id.as_deref() == Some("c-42") && message.state == SendState::Sent)
+    });
+    assert_eq!((sent.id.as_str(), sent.text.as_str(), sent.outgoing), (id.as_str(), "Bringing the seed trays.", true));
+    world.until("the echo to be read", || (world.fake.aid() >= 3).then_some(()));
+    sleep(Duration::from_millis(500));
+    let copies = world.messages(&fernhill).into_iter().filter(|message| message.text == "Bringing the seed trays.").count();
+    assert_eq!(copies, 1, "the echo was shown as a second message");
+    assert_eq!(world.fake.rpc("create_topic").len(), 1);
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn marking_read_sends_one_mark_group_readstate_with_the_messages_time() {
+    let world = World::start();
+    world.ready();
+    let orchard = ours(ORCHARD);
+    let messages = world.until("Orchard's page", || Some(world.messages(&orchard)).filter(|messages| messages.len() == 3));
+    let newest = messages.last().unwrap();
+    assert_eq!(newest.id, "fakeMsg0013");
+
+    world.ask(Request::MarkRead { conversation: orchard.clone(), message_id: newest.id.clone() });
+    let call = world.until("mark_group_readstate", || world.fake.rpc("mark_group_readstate").pop());
+    assert_eq!(call.field(1), Some(json!([[ORCHARD]])));
+    // The message's own time in µs: fakeMsg0013 was made at T0 + 22 min.
+    assert_eq!(call.field(2).and_then(|time| int(&time)), Some(fake::T0 + 22 * 60_000_000));
+    assert_eq!(call.header("x-goog-chat-space-id"), Some(ORCHARD));
+    world.until("the row to be read", || world.conversation(&orchard).filter(|row| row.unread == 0));
+    sleep(Duration::from_millis(500));
+    assert_eq!(world.fake.rpc("mark_group_readstate").len(), 1);
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_pushed_message_appears_with_no_request_and_a_read_elsewhere_clears_the_count() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(1));
+    let before = world.fake.rpcs().len();
+
+    world.fake.push_message(ORCHARD, "fakeMsg0101", ADA, "The gate code changed.");
+    let orchard = ours(ORCHARD);
+    let arrived = world.until("the pushed message", || world.messages(&orchard).into_iter().find(|message| message.id == "fakeMsg0101"));
+    assert_eq!((arrived.text.as_str(), arrived.sender.id.as_str(), arrived.outgoing), ("The gate code changed.", ADA, false));
+    world.until("the count to rise", || world.conversation(&orchard).filter(|row| row.unread == 3));
+
+    world.fake.push_read_elsewhere(ORCHARD, fake::now_us());
+    world.until("the count to clear", || world.conversation(&orchard).filter(|row| row.unread == 0));
+    assert_eq!(world.fake.rpcs().len(), before, "a push caused a request");
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn idle_is_one_open_poll_and_nothing_else() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(3));
+    let (rpcs, chosen, inits, polls) = (world.fake.rpcs().len(), world.fake.choose_servers().len(), world.fake.inits().len(), world.fake.polls().len());
+
+    // Noops now and then, as a server keeps an idle stream alive [U]. Nothing goes out.
+    for _ in 0..15 {
+        world.fake.push_noop();
+        sleep(Duration::from_secs(1));
+        assert!(world.fake.open_polls() <= 1, "two long polls at once");
+    }
+    assert_eq!(world.fake.rpcs().len(), rpcs, "an idle session made an RPC: {:?}", world.fake.rpcs().last().map(|call| call.path.clone()));
+    assert!(world.fake.rpc("heartbeat").is_empty(), "a heartbeat was sent");
+    assert!(world.fake.forwards().is_empty(), "a forward POST was sent while idle");
+    assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len()), (chosen, inits));
+    // The noops keep the one poll open: no new GET for each one.
+    assert_eq!(world.fake.polls().len(), polls, "the poll was opened again while data was flowing");
+    assert_eq!(world.status().unwrap().link, Link::Connected);
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn silence_ends_the_poll_and_a_new_one_carries_the_same_sid_and_aid() {
+    let world = World::start();
+    world.ready();
+    world.fake.push_noop();
+    world.until("the noop to be read", || (world.fake.aid() >= 3).then_some(()));
+    let aid = world.fake.aid();
+    let polls = world.fake.polls().len();
+
+    // No byte at all: the read deadline (60 s, or TINYCLIENT_GOOGLECHAT_QUIET_MS) ends the poll.
+    let again = world.within(Duration::from_secs(75), "a new long poll", || world.fake.polls().get(polls).cloned());
+    assert_eq!(again.param("SID").as_deref(), Some("fakeS001"));
+    assert_eq!(again.param("AID"), Some(aid.to_string()));
+    assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len(), world.fake.bootstraps().len()), (1, 1, 1));
+
+    // A clean end of the GET is the same: a new GET on the same session.
+    world.fake.end_poll();
+    let after = world.until("another long poll", || world.fake.polls().get(polls + 1).cloned());
+    assert_eq!(after.param("SID").as_deref(), Some("fakeS001"));
+    assert_eq!(world.fake.choose_servers().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing_once() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(1));
+
+    world.fake.lose_session();
+    world.until("a new session", || (world.fake.inits().len() == 2 && world.fake.polling()).then_some(()));
+    assert_eq!(world.fake.choose_servers().len(), 2);
+    assert_eq!(world.fake.bootstraps().len(), 1, "a lost SID needs no new page (design §5.4)");
+    let refused = world.fake.polls().iter().filter(|call| call.param("SID").as_deref() == Some("fakeS001")).count();
+    assert!(refused >= 2, "the old SID was not tried once more");
+    let current = world.fake.polls().last().unwrap().clone();
+    assert_eq!((current.param("SID").as_deref(), current.param("gsessionid").as_deref()), (Some("fakeS002"), Some("fakeGSESSION0002")));
+
+    // Gap repair (design §5.6): one listing refresh with one section of 30.
+    let refresh = world.until("the listing refresh", || world.fake.rpc("paginated_world").pop());
+    let sections = refresh.field(2).and_then(|sections| sections.as_array().cloned()).unwrap_or_default();
+    assert_eq!(sections.len(), 1);
+    assert_eq!(field(&sections[0], 1).and_then(int), Some(30));
+    world.settled(Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("paginated_world").len(), 1);
+    assert_eq!(world.status().unwrap().link, Link::Connected);
+
+    // Delivery works on the new session.
+    world.fake.push_message(DM_ADA, "fakeMsg0201", ADA, "Back online.");
+    world.until("the message after the restart", || world.messages(&ours(DM_ADA)).into_iter().find(|message| message.id == "fakeMsg0201"));
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_refused_choose_server_loads_the_page_once_for_a_fresh_registration() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(1));
+
+    world.fake.refuse_choose_server(1);
+    world.fake.lose_session();
+    world.until("a new session after a new page", || (world.fake.inits().len() == 2 && world.fake.polling()).then_some(()));
+    assert_eq!(world.fake.bootstraps().len(), 2, "one new page, not more");
+    assert_eq!(world.fake.choose_servers().len(), 3, "refused once, then asked again after the page");
+    // After the new page, RPCs carry its token and count from 1 again (V3).
+    world.fake.push_message(FERNHILL, "fakeMsg0301", BO, "Anyone seen my gloves?");
+    world.until("the message", || world.messages(&ours(FERNHILL)).into_iter().find(|message| message.id == "fakeMsg0301"));
+    world.send(&ours(FERNHILL), "c-7", "On the bench.");
+    let send = world.until("the send", || world.fake.rpc("create_topic").pop());
+    assert_eq!(send.header("x-framework-xsrf-token"), Some("fakeXSRF0002"));
+    let after: Vec<u32> = world.fake.rpcs().iter().filter(|call| call.header("x-framework-xsrf-token") == Some("fakeXSRF0002")).filter_map(fake::Call::counter).collect();
+    assert!(after.contains(&1), "c did not start again at 1 after the new page: {after:?}");
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn an_er_reply_fails_the_send_in_words_and_is_not_tried_again() {
+    let world = World::start();
+    world.ready();
+    world.fake.script("create_topic", Reply::error(403, 7));
+    let fernhill = ours(FERNHILL);
+    world.send(&fernhill, "c-9", "This one will not go.");
+    let reason = world.until("the send to fail", || {
+        world.messages(&fernhill).into_iter().find_map(|message| match message.state {
+            SendState::Failed { reason } if message.client_id.as_deref() == Some("c-9") => Some(reason),
+            _ => None,
+        })
+    });
+    assert!(!reason.is_empty() && !reason.contains("\"er\"") && !reason.contains(")]}'"), "not in words: {reason}");
+    sleep(Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("create_topic").len(), 1, "a refused send was tried again");
+    assert_eq!(world.status().unwrap().link, Link::Connected, "one refused call is not a lost sign-in");
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_sign_in_page_expires_the_account_and_a_challenge_asks_for_the_browser() {
+    let signed_out = Fake::start();
+    signed_out.set_page(FakePage::SignIn);
+    let world = World::on(signed_out, Some(fake::session_json(agent())), &[]);
+    let status = world.until("the account to expire", || world.status().filter(|status| status.link == Link::Expired));
+    assert!(!status.detail.is_empty(), "no words for the expired sign-in");
+    sleep(Duration::from_secs(3));
+    let calls = world.fake.calls();
+    assert_eq!(calls.len(), 1, "requests after the sign-in page: {calls:#?}");
+
+    let challenged = Fake::start();
+    challenged.set_page(FakePage::Challenge);
+    let world = World::on(challenged, Some(fake::session_json(agent())), &[]);
+    let status = world.until("the account to need the browser", || world.status().filter(|status| !status.required.is_empty()));
+    assert_ne!(status.link, Link::Connected);
+    sleep(Duration::from_secs(3));
+    assert_eq!(world.fake.calls().len(), 1, "a challenge was retried (rule 9)");
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_429_is_waited_out_once_and_a_second_is_given_up() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(1));
+    let fernhill = ours(FERNHILL);
+
+    world.fake.script("list_topics", Reply::too_many(2));
+    world.messages(&fernhill);
+    world.until("Fernhill's page after the wait", || Some(world.messages(&fernhill)).filter(|messages| !messages.is_empty()));
+    let asked: Vec<fake::Call> = world.fake.rpc("list_topics").into_iter().filter(|call| call.conversation().as_deref() == Some(FERNHILL)).collect();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1].at - asked[0].at >= Duration::from_secs(2), "the retry did not wait for Retry-After");
+
+    world.fake.script("create_topic", Reply::too_many(1));
+    world.fake.script("create_topic", Reply::too_many(1));
+    world.send(&fernhill, "c-11", "Twice limited.");
+    world.until("the send to fail", || {
+        world.messages(&fernhill).into_iter().find(|message| message.client_id.as_deref() == Some("c-11") && matches!(message.state, SendState::Failed { .. }))
+    });
+    sleep(Duration::from_secs(3));
+    assert_eq!(world.fake.rpc("create_topic").len(), 2, "no third call after a second 429");
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn rotated_cookies_are_saved_and_sent_and_a_cleared_one_is_dropped() {
+    let fake = Fake::start();
+    fake.set_cookie_once("/", &["__Secure-3PSIDTS=fake3PSIDTS0002; Domain=.google.com; Path=/; Secure; HttpOnly"]);
+    let world = World::on(fake, Some(fake::session_json(agent())), &[]);
+    world.ready();
+    world.settled(Duration::from_secs(1));
+    world.fake.set_cookie_once("/u/0/api/", &[
+        "__Secure-1PSIDTS=fake1PSIDTS0002; Domain=.google.com; Path=/; Secure; HttpOnly; SameSite=None",
+        "SIDCC=fakeSIDCC0002; Domain=.google.com; Path=/; Max-Age=31536000",
+        "OTZ=; Domain=chat.google.com; Path=/; Max-Age=0",
+        "NID=fakeElsewhere; Domain=.example.invalid; Path=/",
+    ]);
+    world.messages(&ours(FERNHILL));
+    world.until("Fernhill's page", || world.fake.rpc("list_topics").into_iter().find(|call| call.conversation().as_deref() == Some(FERNHILL)));
+
+    let saved = world.until("the rotated cookies to be saved", || {
+        world.saved().filter(|saved| saved["accounts"][0]["cookies"]["__Secure-1PSIDTS"] == "fake1PSIDTS0002")
+    });
+    let cookies = &saved["accounts"][0]["cookies"];
+    assert_eq!((&cookies["SIDCC"], &cookies["__Secure-3PSIDTS"], &cookies["SID"]), (&json!("fakeSIDCC0002"), &json!("fake3PSIDTS0002"), &json!("fakeSIDcookie0001")));
+    assert!(cookies.get("OTZ").is_none(), "a cookie cleared with Max-Age=0 was kept");
+    assert!(cookies.get("NID").is_none(), "a cookie for another domain was taken");
+    assert_eq!(saved["accounts"][0]["locale"], LOCALE);
+
+    // The next request carries the new values.
+    world.ask(Request::MarkRead { conversation: ours(FERNHILL), message_id: String::new() });
+    world.send(&ours(FERNHILL), "c-12", "Fresh cookies.");
+    let next = world.until("a later call", || world.fake.rpc("create_topic").pop());
+    let sent = next.header("cookie").unwrap();
+    assert!(sent.contains("__Secure-1PSIDTS=fake1PSIDTS0002") && sent.contains("SIDCC=fakeSIDCC0002") && !sent.contains("OTZ="), "{sent}");
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn a_split_frame_reads_whole_and_an_oversized_one_restarts_the_channel() {
+    let world = World::start();
+    world.ready();
+    world.fake.push_message_split(DM_ADA, "fakeMsg0401", ADA, "This frame came in two halves.");
+    world.until("the split message", || world.messages(&ours(DM_ADA)).into_iter().find(|message| message.id == "fakeMsg0401"));
+
+    let inits = world.fake.inits().len();
+    world.fake.push(Push::Oversized);
+    world.until("a new session after the oversized frame", || (world.fake.inits().len() > inits && world.fake.polling()).then_some(()));
+    assert!(matches!(world.ask(Request::Ping), Response::Pong), "chatd is not answering");
+    world.fake.push_message(DM_ADA, "fakeMsg0402", ADA, "Still here.");
+    world.until("a message after the restart", || world.messages(&ours(DM_ADA)).into_iter().find(|message| message.id == "fakeMsg0402"));
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn nothing_secret_reaches_the_log() {
+    let world = World::with(Some(fake::session_json(agent())), &[("TINYCLIENT_TEST_LOG", "1")]);
+    world.ready();
+    world.until("Fernhill's page", || Some(world.messages(&ours(FERNHILL))).filter(|messages| !messages.is_empty()));
+    world.send(&ours(FERNHILL), "c-13", "Logged?");
+    world.until("the send", || world.fake.rpc("create_topic").pop());
+    world.fake.script("list_topics", Reply::error(403, 7));
+    world.messages(&ours(ORCHARD));
+    world.fake.lose_session();
+    world.until("a new session", || (world.fake.inits().len() == 2).then_some(()));
+    sleep(Duration::from_millis(500));
+
+    let log = world.stderr();
+    for secret in fake::secrets() {
+        assert!(!log.contains(&secret), "the log holds {secret}:\n{log}");
+    }
+    assert!(!log.contains(HANDLE), "the log holds the registration handle");
+}
+
+/// A stand-in for `tinyclient-login`: records its arguments, then prints the invented session
+/// or exits with the code a test chose. A real executable, as Windows will not run a script.
+fn stand_in_helper(dir: &std::path::Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let source = dir.join("login.rs");
+    let helper = dir.join(format!("login{}", std::env::consts::EXE_SUFFIX));
+    let program = r#"fn main() {
+    let dir = std::env::var("TINYCLIENT_LOGIN_DIR").unwrap();
+    let args = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    std::fs::write(format!("{dir}/args"), args).unwrap();
+    let code: i32 = std::fs::read_to_string(format!("{dir}/code")).unwrap().trim().parse().unwrap();
+    if code == 0 {
+        print!("{}", std::fs::read_to_string(format!("{dir}/out")).unwrap());
+    }
+    std::process::exit(code);
+}
+"#;
+    std::fs::write(&source, program).unwrap();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let built = Command::new(rustc).arg(&source).arg("-o").arg(&helper).status().unwrap();
+    assert!(built.success(), "could not build the sign-in stand-in");
+    helper
+}
+
+#[test]
+#[ignore = "needs the adapter glue"]
+fn signing_in_runs_the_helper_reads_the_page_and_keeps_the_account_and_a_closed_window_keeps_nothing() {
+    let scratch = std::env::temp_dir().join(format!("tinyclient-gchat-login-{}", std::process::id()));
+    let helper = stand_in_helper(&scratch);
+    std::fs::write(scratch.join("out"), fake::helper_output(agent())).unwrap();
+    let vars = [("TINYCLIENT_LOGIN", helper.to_str().unwrap()), ("TINYCLIENT_LOGIN_DIR", scratch.to_str().unwrap())];
+
+    // The window closed: exit 1. Nothing is saved and no account appears.
+    std::fs::write(scratch.join("code"), "1").unwrap();
+    let world = World::with(None, &vars);
+    let begin = |world: &World| {
+        if matches!(world.sign_in(None), SignInStep::Browser { waiting: false, .. }) {
+            world.sign_in(Some(SignInInput::OpenBrowser));
+        }
+    };
+    begin(&world);
+    world.until("the sign-in to fail", || matches!(world.sign_in(None), SignInStep::Failed { .. }).then_some(()));
+    assert_eq!(std::fs::read_to_string(scratch.join("args")).unwrap().trim(), "googlechat");
+    assert!(world.saved().is_none() && world.status().is_none(), "a closed window kept something");
+    assert!(world.fake.calls().is_empty(), "Google was asked although nobody signed in");
+    drop(world);
+
+    // Signed in: the helper's cookies open the page, the page says who I am, and that is kept.
+    std::fs::write(scratch.join("code"), "0").unwrap();
+    let world = World::with(None, &vars);
+    begin(&world);
+    let done = world.until("the sign-in to finish", || match world.sign_in(None) {
+        SignInStep::Done { account } => Some(account),
+        SignInStep::Failed { reason } => panic!("sign-in failed: {reason}\n{}", world.stderr()),
+        _ => None,
+    });
+    assert_eq!(done, Some(account()));
+    assert!(!world.fake.bootstraps().is_empty(), "the page was not read");
+    let saved = world.until("the session to be saved", || world.saved());
+    let first = &saved["accounts"][0];
+    assert_eq!((first["id"].as_str(), first["locale"].as_str(), first["user_agent"].as_str()), (Some(ME), Some(LOCALE), Some(agent())));
+    assert_eq!(first["cookies"]["SID"], "fakeSIDcookie0001");
+    world.until("the account to connect", || world.status().filter(|status| status.link == Link::Connected));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
