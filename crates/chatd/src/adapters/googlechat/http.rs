@@ -11,9 +11,18 @@
 //!
 //! Errors are told apart by what they ask of us (design §5.4): sign in again (`SignedOut`), act in
 //! a browser (`NeedsAttention`), wait (`Limited`), try later (`Dropped`), or give up on this one
-//! call (`Refused`). A 429 is waited out once, here, when Google says how long and that is not
-//! long; a second one is the caller's to report. The socket thread's connect and reconnect calls
-//! use [`Api::rpc_once`] instead, so the adapter counts every 429 of a reconnect itself.
+//! call (`Refused`).
+//!
+//! A 429 (rule 7, docs 07 §5: wait the full Retry-After, try once more, then tell the user) is
+//! handled in one place, the [`Limiter`] the `Api` holds and shares with every channel session.
+//! Every request to Google (the page, each `/api` call, chooseServer, init, forward,
+//! refreshCreds, the long poll, the terminate POST) first asks it: inside a Retry-After nothing
+//! is sent and the request answers `Limited` with the time left. A 429 from any of them starts
+//! (or lengthens) that quiet time for both threads and is counted; the second since the last
+//! call that worked makes the account say it was slowed, and the next call that works takes the
+//! words away. [`Api::retry`] is the one retry: wait out the quiet time, then call once more.
+//! The command thread's calls ([`Api::rpc`]) use it; the socket thread's ([`Api::rpc_once`], the
+//! channel) never wait inside a call, and the adapter waits before it asks again.
 //!
 //! Once Google signed the account out or asked for a browser, [`Api::close`] shuts the account:
 //! from then on no request leaves, from either thread or from a channel session made from this
@@ -34,7 +43,8 @@ const ORIGIN: &str = "https://chat.google.com";
 const REFERER: &str = "https://chat.google.com/";
 /// The least time between two calls to Google (design §5.7).
 pub const GAP: Duration = Duration::from_millis(250);
-/// A 429 is waited out once when Google asks for no longer than this (as Teams does).
+/// [`Api::retry`] waits out a Retry-After no longer than this (as Teams does); a longer one
+/// answers `Limited` at once, so the command thread is never held for long.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// How long to wait after a 429 that names no time (design §5.4).
 const LIMITED_FOR: Duration = Duration::from_secs(30);
@@ -70,6 +80,8 @@ pub struct Api {
     halt: OnceLock<Arc<dyn Halt>>,
     /// Set once Google signed the account out or asked for a browser.
     shut: Arc<Shut>,
+    /// Google's last Retry-After and the 429s since the last call that worked.
+    limiter: Arc<Limiter>,
 }
 
 /// Why no request may go to Google, once one may not. One per `Api`, shared with every channel
@@ -93,6 +105,104 @@ impl Shut {
     pub fn close(&self, err: &CallError) {
         if matches!(err, CallError::SignedOut(_) | CallError::NeedsAttention(_)) {
             self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(|| err.clone());
+        }
+    }
+}
+
+/// Google's Retry-After, for every request either thread or a channel session makes (rule 7).
+/// One per `Api`, shared with every channel session made from it, and asked before each request
+/// leaves ([`Limiter::check`]).
+#[derive(Default)]
+pub struct Limiter {
+    state: Mutex<Limits>,
+    /// Told `true` when the account is to say it was slowed, `false` when that is over.
+    tell: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+}
+
+#[derive(Debug, Default)]
+struct Limits {
+    /// No request goes to Google before this.
+    quiet_until: Option<Instant>,
+    /// 429s since the last call that worked.
+    count: u32,
+    /// The account says it was slowed.
+    slowed: bool,
+}
+
+impl std::fmt::Debug for Limiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Limiter").field(&*self.state()).finish()
+    }
+}
+
+impl Limiter {
+    fn state(&self) -> MutexGuard<'_, Limits> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// How long until a request may go, while a Retry-After is running.
+    pub fn quiet(&self) -> Option<Duration> {
+        let until = self.state().quiet_until?;
+        let left = until.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// `Err(Limited)` with the time left while a Retry-After is running: the request is not sent.
+    pub fn check(&self) -> Result<(), CallError> {
+        self.quiet().map_or(Ok(()), |left| Err(CallError::Limited { retry_after: left }))
+    }
+
+    /// True from the second 429 since the last call that worked.
+    pub fn slowed(&self) -> bool {
+        self.state().count >= 2
+    }
+
+    /// How the account's "slowed" words are shown: `tell(true)` shows them, `tell(false)` takes
+    /// them away. Set once, by the adapter.
+    pub fn on_slowed(&self, tell: Box<dyn Fn(bool) + Send + Sync>) {
+        let _ = self.tell.set(tell);
+    }
+
+    /// What one request that was sent came back with: a 429 starts or lengthens the quiet time
+    /// and is counted, an answer that worked resets the count, anything else changes nothing.
+    pub fn note<T>(&self, result: &Result<T, CallError>) {
+        match result {
+            Ok(_) => self.answered(),
+            Err(CallError::Limited { retry_after }) => self.limited(*retry_after),
+            Err(_) => {}
+        }
+    }
+
+    fn limited(&self, retry_after: Duration) {
+        let until = Instant::now() + retry_after;
+        let tell = {
+            let mut state = self.state();
+            state.quiet_until = Some(state.quiet_until.map_or(until, |held| held.max(until)));
+            state.count = state.count.saturating_add(1);
+            let tell = state.count >= 2 && !state.slowed;
+            state.slowed |= tell;
+            tell
+        };
+        tracing::info!("googlechat: Google asked for a pause of {} s", retry_after.as_secs());
+        if tell {
+            self.tell(true);
+        }
+    }
+
+    fn answered(&self) {
+        let tell = {
+            let mut state = self.state();
+            state.count = 0;
+            std::mem::take(&mut state.slowed)
+        };
+        if tell {
+            self.tell(false);
+        }
+    }
+
+    fn tell(&self, slowed: bool) {
+        if let Some(tell) = self.tell.get() {
+            tell(slowed);
         }
     }
 }
@@ -166,6 +276,7 @@ impl Api {
             asked: Mutex::new(None),
             halt: OnceLock::new(),
             shut: Arc::default(),
+            limiter: Arc::default(),
         }
     }
 
@@ -183,6 +294,17 @@ impl Api {
     /// The account's shut state, for a channel session to check before each of its requests.
     pub fn shut(&self) -> Arc<Shut> {
         self.shut.clone()
+    }
+
+    /// The account's Retry-After and 429 count, for a channel session to check and note each of
+    /// its requests.
+    pub fn limiter(&self) -> Arc<Limiter> {
+        self.limiter.clone()
+    }
+
+    /// How long until a request may go to Google, while a Retry-After is running.
+    pub fn quiet(&self) -> Option<Duration> {
+        self.limiter.quiet()
     }
 
     /// Gives the calls the adapter's stop, so a wait (a 429's, the channel's) ends with it.
@@ -222,8 +344,15 @@ impl Api {
     /// again at 1.
     pub fn bootstrap(&self) -> Result<Boot, CallError> {
         self.shut.check()?;
+        self.limiter.check()?;
         let url = format!("{}/", self.base);
         self.guard(&url)?;
+        let result = self.load_page(&url);
+        self.limiter.note(&result);
+        result
+    }
+
+    fn load_page(&self, url: &str) -> Result<Boot, CallError> {
         let (locale, cookies) = {
             let account = self.account();
             (account.locale.clone(), session::cookie_header(&account))
@@ -231,7 +360,7 @@ impl Api {
         self.pace();
         let request = self
             .agent
-            .get(&url)
+            .get(url)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", &locale)
             .header("Cookie", &cookies);
@@ -272,33 +401,54 @@ impl Api {
     ///
     /// The reply is answered as it came, `)]}'` included. A reply whose top-level tag is `er` is
     /// an error here, never an answer.
+    ///
+    /// The command thread's calls go this way, through [`Api::retry`]: inside a Retry-After, or
+    /// after a 429, the call is made once more when the Retry-After has passed.
     pub fn rpc(&self, method: &str, space: Option<&str>, body: String) -> Result<String, CallError> {
         valid(method, space)?;
-        let mut waited = false;
-        loop {
-            match self.call(method, space, &body) {
-                Err(CallError::Limited { retry_after }) if !waited && retry_after <= PATIENCE => {
-                    waited = true;
-                    if self.pause(retry_after) {
-                        return Err(CallError::Dropped("stopped".to_owned()));
-                    }
-                }
-                answer => return answer,
-            }
-        }
+        self.retry(|| self.call(method, space, &body))
     }
 
-    /// As [`Api::rpc`], with no wait and no retry after a 429: the caller counts it. The socket
-    /// thread's connect and reconnect calls go this way, so a reconnect under a steady 429 makes
-    /// exactly as many requests as the adapter allows (rule 7).
+    /// As [`Api::rpc`], with no wait and no second try: a 429, or a Retry-After still running,
+    /// answers `Limited` at once. The socket thread's calls go this way; it waits on
+    /// [`Api::quiet`] itself before it asks again, so its stream is never held inside a call.
     pub fn rpc_once(&self, method: &str, space: Option<&str>, body: String) -> Result<String, CallError> {
         valid(method, space)?;
         self.call(method, space, &body)
     }
 
-    /// One `/api` request, with no retry.
+    /// The one retry after a 429 (rule 7): `call` once; if it answers `Limited` (a 429, or a
+    /// Retry-After still running so nothing was sent), wait until the Retry-After has passed and
+    /// call once more. Whatever that answers is the answer: a 429 on it is counted, so the
+    /// account says it was slowed. A Retry-After longer than [`PATIENCE`] is not waited out here:
+    /// it answers `Limited` at once, and nothing is sent early.
+    pub fn retry<T>(&self, mut call: impl FnMut() -> Result<T, CallError>) -> Result<T, CallError> {
+        match call() {
+            Err(limited @ CallError::Limited { .. }) => {
+                let left = self.quiet().unwrap_or_default();
+                if left > PATIENCE {
+                    return Err(limited);
+                }
+                if self.pause(left) {
+                    return Err(CallError::Dropped("stopped".to_owned()));
+                }
+                call()
+            }
+            answer => answer,
+        }
+    }
+
+    /// One `/api` request, with no retry: not sent while the account is shut or a Retry-After is
+    /// running, and its answer noted by the [`Limiter`].
     fn call(&self, method: &str, space: Option<&str>, body: &str) -> Result<String, CallError> {
         self.shut.check()?;
+        self.limiter.check()?;
+        let result = self.send(method, space, body);
+        self.limiter.note(&result);
+        result
+    }
+
+    fn send(&self, method: &str, space: Option<&str>, body: &str) -> Result<String, CallError> {
         let xsrf = self.xsrf.lock().unwrap().clone();
         if xsrf.is_empty() {
             return Err(CallError::Dropped("Google Chat is not connected yet".to_owned()));
@@ -846,6 +996,38 @@ mod tests {
         let err = api.rpc("a", None, "[]".into()).unwrap_err();
         assert_eq!(err, CallError::Limited { retry_after: Duration::from_secs(120) });
         assert_eq!(fake.seen().len(), 2);
+    }
+
+    #[test]
+    fn a_429_holds_every_request_until_its_retry_after_and_the_second_since_an_answer_says_so() {
+        let limited = || (429, vec!["Retry-After: 1".to_owned()], String::new());
+        let (fake, api) = connected(vec![limited(), ok(")]}'\n[[]]"), limited(), limited(), ok(")]}'\n[[]]")]);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let heard = told.clone();
+        api.limiter().on_slowed(Box::new(move |slowed| heard.lock().unwrap().push(slowed)));
+
+        // One 429: nothing more is sent, from any path, until its Retry-After has passed.
+        let limited_at = Instant::now();
+        assert_eq!(api.rpc_once("a", None, "[]".into()), Err(CallError::Limited { retry_after: Duration::from_secs(1) }));
+        assert!(matches!(api.rpc_once("b", None, "[]".into()), Err(CallError::Limited { .. })));
+        assert!(matches!(api.bootstrap(), Err(CallError::Limited { .. })));
+        assert_eq!(fake.seen().len(), 2);
+        // The retry waits it out, then the call works and the count starts again.
+        assert!(api.rpc("c", None, "[]".into()).is_ok());
+        let seen = fake.seen();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].at - limited_at >= Duration::from_secs(1) - Duration::from_millis(20), "the retry went early");
+        assert!(told.lock().unwrap().is_empty(), "one 429 was said");
+
+        // A 429 and a 429 on its retry: said once; the next call that works takes it away.
+        assert!(matches!(api.rpc("d", None, "[]".into()), Err(CallError::Limited { .. })));
+        assert_eq!(fake.seen().len(), 5);
+        assert!(api.limiter().slowed());
+        assert_eq!(*told.lock().unwrap(), [true]);
+        std::thread::sleep(api.quiet().unwrap_or_default());
+        assert!(api.rpc_once("e", None, "[]".into()).is_ok());
+        assert!(!api.limiter().slowed());
+        assert_eq!(*told.lock().unwrap(), [true, false]);
     }
 
     /// A test account's context in a store in memory, and the adapter whose drop stops it.

@@ -68,7 +68,7 @@ use protocol::{Capabilities, Link, Message};
 use schema::{ArrayView, ConversationRef, Event, EventKind, Source};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use sync::Cursor;
@@ -84,8 +84,8 @@ const SEND_HEARTBEAT: bool = false;
 /// What a command answers, with no call made, once Google Chat signed the account out.
 const SIGN_IN_AGAIN: &str = "Google Chat needs you to sign in again.";
 
-/// What the account says once the socket thread met a second 429 since the last connect that
-/// worked (at a connect or in the reconnect ladder). It goes at the next connect that works.
+/// What the account says from the second 429 since the last call to Google that worked, from
+/// either thread (`http::Limiter`). It goes at the next call that works.
 const SLOWED: &str = "Google Chat asked tinyclient to slow down. It will try again in a while.";
 
 /// After the live session is lost, the next attempt waits this long, doubling each time it
@@ -100,9 +100,6 @@ const PACE: Duration = Duration::from_millis(1500);
 /// The pause between the calls of one repair. The browser made its three within 1.6 s (live
 /// findings 2, V11).
 const REPAIR_GAP: Duration = Duration::from_millis(400);
-/// The longest a 429's Retry-After in a repair is waited out on the socket thread, which carries
-/// the live stream. A longer one leaves the gap to the command thread ([`Live::limited_in_repair`]).
-const REPAIR_WAIT_MOST: Duration = Duration::from_secs(60);
 /// The most event envelopes one catch-up reply is read for: its own page size (2000 for the
 /// user, 500 for a conversation, live findings 2 V11). It is never asked for a second page.
 const CATCH_UP_MOST: usize = 2000;
@@ -161,11 +158,12 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         ctx,
         watches: WatchIds::default(),
         held: Mutex::default(),
-        limits: AtomicU32::new(0),
+        gap: Mutex::default(),
         warmed: AtomicBool::new(false),
     });
     // Every wait inside a call (a 429's, the channel's retry) ends when the adapter stops.
     live.api.set_halt(Arc::new(live.ctx.clone()));
+    live.api.limiter().on_slowed(slowed_words(live.ctx.clone(), live.api.shut()));
     let socket = live.clone();
     std::thread::Builder::new()
         .name("googlechat-link".into())
@@ -188,10 +186,9 @@ struct Live {
     name: String,
     watches: WatchIds,
     held: Mutex<Held>,
-    /// The 429s the socket thread met since the last connect that worked, at a connect or in the
-    /// reconnect ladder: the first is waited out and tried once more; from the second the account
-    /// says so (rule 7).
-    limits: AtomicU32,
+    /// What a repair that met a 429 left to do once its Retry-After has passed: one slot, so
+    /// however often the stream is lost inside a Retry-After, one retry is left (rule 7).
+    gap: Mutex<Option<Gap>>,
     /// The unread conversations were warmed: once per adapter run, never on a reconnect (rule 6).
     warmed: AtomicBool,
 }
@@ -238,16 +235,36 @@ enum CaughtUp {
     Whole,
     /// Some of it, or none: the open conversation's newest page covers the rest.
     Partly,
-    /// A 429, with its Retry-After: the repair stops there ([`Live::limited_in_repair`]).
-    Limited(Duration),
+    /// A 429, or a Retry-After still running: the repair stops there ([`Live::limited_in_repair`]).
+    Limited,
 }
 
-/// Whether a call on the command thread's way waits out one 429 and asks again (`Api::rpc`), or
-/// answers the 429 to its caller at once (`Api::rpc_once`).
+/// What a repair stopped by a 429 leaves for the one retry after its Retry-After.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gap {
+    /// The open conversation's newest page, which brings what the gap held there.
+    Page(String),
+    /// With no conversation open, the repair once more.
+    Repair,
+}
+
+/// Whether a `list_topics` call waits out a Retry-After and asks once more ([`Api::retry`], the
+/// command thread's calls), or answers `Limited` at once (`Api::rpc_once`, the socket thread's,
+/// which never waits inside a call).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wait {
     Once,
     Never,
+}
+
+/// What the `Limiter` calls when the account is slowed (`true`) and when a call worked again
+/// (`false`). Once the account is closed its own words stay.
+fn slowed_words(ctx: Context, shut: Arc<http::Shut>) -> Box<dyn Fn(bool) + Send + Sync> {
+    Box::new(move |slowed| {
+        if shut.why().is_none() {
+            ctx.attention(if slowed { SLOWED } else { "" });
+        }
+    })
 }
 
 /// The conversations already asked about with a listing refresh, and when the last one went.
@@ -301,21 +318,38 @@ impl Live {
         true
     }
 
-    /// A connect worked: the count of 429s starts again, and nothing is asked of the user any
-    /// more.
-    fn reopen(&self) {
-        self.limits.store(0, Ordering::SeqCst);
-        self.ctx.attention("");
+    /// Waits, on the socket thread, until no Retry-After is running, so its next request is not
+    /// refused by the `Limiter` (rule 7: nothing goes to Google before a Retry-After has passed).
+    /// `Context::pause`, so a stop ends it. True if the adapter was stopped.
+    fn hold(&self) -> bool {
+        while let Some(left) = self.api.quiet() {
+            if self.ctx.pause(left) {
+                return true;
+            }
+        }
+        self.ctx.stopped()
     }
 
-    /// Counts one 429 the socket thread met. From the second since the last connect that worked,
-    /// the account says so. Answers the count.
-    fn limited(&self) -> u32 {
-        let count = self.limits.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        if count >= 2 {
-            self.ctx.attention(SLOWED);
+    fn gap(&self) -> MutexGuard<'_, Option<Gap>> {
+        self.gap.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The one retry after a repair's 429, once its Retry-After has passed (never before): the
+    /// open conversation's newest page, or with none open the repair again. A 429 on it is
+    /// counted by the `Limiter`, so the account says it was slowed, and nothing more is tried.
+    fn retry_gap(&self, registration: &mut Registration) {
+        if self.api.quiet().is_some() || self.closed().is_some() {
+            return;
         }
-        count
+        let Some(gap) = self.gap().take() else { return };
+        tracing::info!("googlechat: the gap is asked for again after its Retry-After");
+        match gap {
+            Gap::Page(open) => {
+                let page = self.newest_page(&open, Wait::Never);
+                self.report(page);
+            }
+            Gap::Repair => self.repair_now(None, registration, false),
+        }
     }
 
     /// What the socket thread does once the account is closed: a lost sign-in ends the adapter's
@@ -360,6 +394,9 @@ impl Live {
     /// the session cannot go on.
     fn connect(&self) -> Failure {
         let ctx = &self.ctx;
+        if self.hold() {
+            return Failure::Dropped("stopped".to_owned());
+        }
         let boot = match self.api.bootstrap() {
             Ok(boot) => boot,
             Err(err) => return self.failure(err),
@@ -392,7 +429,6 @@ impl Live {
             return Failure::Dropped("stopped".to_owned());
         }
         tracing::info!("googlechat: connected (heartbeat {})", if SEND_HEARTBEAT { "on" } else { "off" });
-        self.reopen();
         ctx.link(Link::Connected);
         // Whether this session's gap was already repaired (a session from the page has none).
         let mut repaired = true;
@@ -401,6 +437,17 @@ impl Live {
                 channel.terminate();
                 return Failure::Dropped("stopped".to_owned());
             }
+            // What a repair's 429 left, once its Retry-After has passed.
+            self.retry_gap(&mut registration);
+            // The next poll is a request: inside a Retry-After (a 429 on either thread) it waits.
+            if !channel.polling() && self.api.quiet().is_some() {
+                ctx.link(Link::Offline);
+                if self.hold() {
+                    channel.terminate();
+                    return Failure::Dropped("stopped".to_owned());
+                }
+                ctx.link(Link::Connected);
+            }
             let next = channel.next(ctx);
             channel.sync_cookies(&self.api);
             self.save_cookies();
@@ -408,21 +455,15 @@ impl Live {
                 Ok(Some(events)) => events.into_iter().for_each(|event| self.apply(event)),
                 Ok(None) => {}
                 Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return self.failure(err),
-                // The long poll or a forward POST met a 429: counted with the ladder's, and its
-                // Retry-After waited out before any chooseServer (rule 7).
+                // The long poll or a forward POST met a 429 (or a Retry-After the command thread
+                // met): a new session is chosen only after it has passed (`restart` holds first).
+                // From the second 429 the account says so and the next try is `keep_connected`'s.
                 Err(CallError::Limited { retry_after }) => {
                     tracing::info!("googlechat: the live session was limited for {} s", retry_after.as_secs());
-                    if self.limited() >= 2 {
-                        self.save_cookies();
-                        ctx.link(Link::Offline);
-                        if ctx.pause(retry_after) {
-                            return Failure::Dropped("stopped".to_owned());
-                        }
-                        return Failure::Dropped("Google Chat limited the live session twice".to_owned());
-                    }
                     ctx.link(Link::Offline);
-                    if ctx.pause(retry_after) {
-                        return Failure::Dropped("stopped".to_owned());
+                    if self.api.limiter().slowed() {
+                        self.save_cookies();
+                        return Failure::Dropped("Google Chat limited the live session twice".to_owned());
                     }
                     let resume = channel.resume_point();
                     (channel, repaired) = match self.restart(&mut registration, resume) {
@@ -456,13 +497,12 @@ impl Live {
     /// the stream from `resume`; when it cannot (nothing to resume from, or a new registration),
     /// the gap is repaired at once. Answers the session and whether it was repaired.
     ///
-    /// Every 429 the socket thread meets between two connects that work is counted together
-    /// ([`Live::limited`]): the live session's own (in `connect`, waited out before the ladder
-    /// starts), the ladder's, and the repair's. No call in the ladder or the repair waits out a
-    /// 429 of its own (`Api::rpc_once`). A first 429 here is waited out in full (its Retry-After)
-    /// and the session tried once more. A second one is said on the account, its Retry-After is
-    /// waited out too, and the ladder ends, so the next try is `keep_connected`'s own, after its
-    /// backoff (rule 7).
+    /// Each attempt first waits out any Retry-After ([`Live::hold`]), so nothing in the ladder goes
+    /// to Google early, whichever thread met the 429. No call in the ladder waits inside itself
+    /// (`Api::rpc_once`). After a 429 the session is tried once more when its Retry-After has
+    /// passed; from the second 429 since a call worked (`Limiter::slowed`, which also says so on
+    /// the account) the ladder ends, so the next try is `keep_connected`'s own, after its backoff
+    /// and the Retry-After (rule 7).
     fn restart(&self, registration: &mut Registration, resume: Option<Resume>) -> Result<(Channel, bool), Failure> {
         let ctx = &self.ctx;
         let mut wait = RESTART_FIRST;
@@ -473,10 +513,12 @@ impl Live {
             if let Some(closed) = self.closed() {
                 return Err(self.closed_failure(closed));
             }
+            if self.hold() {
+                return Err(Failure::Dropped("stopped".to_owned()));
+            }
             let pause = match channel::reconnect(&self.api, registration, crate::hub::now(), &self.watches, resume) {
                 Ok(reconnected) => {
                     self.save_cookies();
-                    self.reopen();
                     ctx.link(Link::Connected);
                     // A resumed stream misses nothing (live findings 2, V10): no repair then.
                     let repair = resume.is_none() || reconnected.renewed;
@@ -487,15 +529,14 @@ impl Live {
                 }
                 Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return Err(self.failure(err)),
                 Err(CallError::Limited { retry_after }) => {
-                    if self.limited() >= 2 {
+                    tracing::info!("googlechat: reconnecting was limited for {} s", retry_after.as_secs());
+                    if self.api.limiter().slowed() {
                         self.save_cookies();
                         ctx.link(Link::Offline);
-                        if ctx.pause(retry_after) {
-                            return Err(Failure::Dropped("stopped".to_owned()));
-                        }
                         return Err(Failure::Dropped("Google Chat limited the reconnect twice".to_owned()));
                     }
-                    retry_after.max(wait)
+                    // The next attempt holds until the Retry-After has passed.
+                    Duration::ZERO
                 }
                 Err(err) => {
                     tracing::info!("googlechat: reconnecting failed: {}", super::net::redact(&format!("{err:?}")));
@@ -518,9 +559,15 @@ impl Live {
     /// its newest revision held to its listing entry's. One call each, no further pages, and no
     /// `list_topics` unless a range is unknown or a reply says it is not complete; then the open
     /// conversation's newest page instead (rules 4 and 5: no crawl). A 429 on any of them ends
-    /// the repair: it is counted with the ladder's, its Retry-After waited out, and one call made
-    /// after it ([`Live::limited_in_repair`]).
+    /// the repair and leaves one retry for after its Retry-After ([`Live::limited_in_repair`]).
     fn repair(&self, world: Option<&str>, registration: &mut Registration) {
+        // A new repair covers what an earlier one left for its retry.
+        self.gap().take();
+        self.repair_now(world, registration, true);
+    }
+
+    /// The repair; `first` is false for the one retry after a 429, which leaves nothing more.
+    fn repair_now(&self, world: Option<&str>, registration: &mut Registration, first: bool) {
         let ctx = &self.ctx;
         if self.closed().is_some() {
             return;
@@ -549,17 +596,7 @@ impl Live {
                 }
                 listed
             }
-            Err(CallError::Limited { retry_after }) => {
-                let mut again = || {
-                    let (listed, fresh) = sync::renewed_listing(&self.api, ctx)?;
-                    if let Some(fresh) = fresh {
-                        *registration = fresh;
-                    }
-                    self.take_listing(listed);
-                    Ok(())
-                };
-                return self.limited_in_repair("the listing", retry_after, open.as_deref(), &mut again);
-            }
+            Err(CallError::Limited { .. }) => return self.limited_in_repair("the listing", open, first),
             Err(err) => {
                 self.close(&err);
                 tracing::info!("googlechat: the listing after a new session failed: {}", super::net::redact(&format!("{err:?}")));
@@ -577,14 +614,8 @@ impl Live {
                     return;
                 }
                 let body = schema::catch_up_user(&self.api.locale(), from, to);
-                match self.catch_up(schema::CATCH_UP_USER, None, body.clone()) {
-                    CaughtUp::Limited(retry_after) => {
-                        let mut again = || match self.catch_up(schema::CATCH_UP_USER, None, body.clone()) {
-                            CaughtUp::Limited(retry_after) => Err(CallError::Limited { retry_after }),
-                            _ => Ok(()),
-                        };
-                        return self.limited_in_repair(schema::CATCH_UP_USER, retry_after, open.as_deref(), &mut again);
-                    }
+                match self.catch_up(schema::CATCH_UP_USER, None, body) {
+                    CaughtUp::Limited => return self.limited_in_repair(schema::CATCH_UP_USER, open, first),
                     caught => caught == CaughtUp::Whole,
                 }
             }
@@ -600,8 +631,7 @@ impl Live {
                 }
                 let body = schema::catch_up_group(&self.api.locale(), &conversation, from, to);
                 match self.catch_up(schema::CATCH_UP_GROUP, Some(conversation.id()), body) {
-                    // The retry is the open conversation's page, so `again` is never asked.
-                    CaughtUp::Limited(retry_after) => return self.limited_in_repair(schema::CATCH_UP_GROUP, retry_after, Some(&open), &mut || Ok(())),
+                    CaughtUp::Limited => return self.limited_in_repair(schema::CATCH_UP_GROUP, Some(open), first),
                     caught => caught == CaughtUp::Whole,
                 }
             }
@@ -613,60 +643,24 @@ impl Live {
         }
     }
 
-    /// A 429 in a repair, as rule 7 says (docs 07 §5): wait out the full Retry-After, try once
-    /// more, then tell the user. The 429 is counted with the connect's and the ladder's, and the
-    /// rest of the repair is not asked for. Once the full Retry-After has passed, exactly one call
-    /// goes: the open conversation's newest page, which brings what the gap held there, or, with
-    /// no conversation open, the limited call again (`again`). A 429 on that call is counted too,
-    /// so the account says it was slowed; nothing more is tried in this repair.
-    ///
-    /// The socket thread carries the live stream, so it waits here at most [`REPAIR_WAIT_MOST`].
-    /// A longer Retry-After is not waited out on it, and nothing is called early instead: the
-    /// stream goes on at once, and the open conversation's newest page is left to the command
-    /// thread, queued by a timer thread only after the full Retry-After (that page then follows
-    /// the command thread's own 429 rule). With no conversation open, nothing is queued: the next
-    /// repair, or opening a conversation, brings what was missed.
-    fn limited_in_repair(&self, what: &str, retry_after: Duration, open: Option<&str>, again: &mut dyn FnMut() -> Result<(), CallError>) {
-        let ctx = &self.ctx;
-        tracing::info!("googlechat: {what} in a repair was limited for {} s", retry_after.as_secs());
-        self.limited();
-        if retry_after > REPAIR_WAIT_MOST {
-            if let Some(open) = open {
-                let (later, open) = (ctx.clone(), open.to_owned());
-                let timer = std::thread::Builder::new().name("googlechat-gap".into()).spawn(move || {
-                    if !later.pause(retry_after) {
-                        sync::queue_open(&later, Some(&open));
-                    }
-                });
-                if let Err(err) = timer {
-                    tracing::info!("googlechat: the gap's page was not queued: {err}");
-                }
-            }
-            return;
-        }
-        if ctx.pause(retry_after) || self.closed().is_some() {
-            return;
-        }
-        let again = match open {
-            Some(open) => self.newest_page(open, Wait::Never),
-            None => again(),
-        };
-        self.save_cookies();
-        match again {
-            Ok(()) => {}
-            Err(CallError::Limited { retry_after }) => {
-                tracing::info!("googlechat: the retry after {what} in a repair was limited for {} s", retry_after.as_secs());
-                self.limited();
-            }
-            Err(err) => {
-                self.close(&err);
-                tracing::info!("googlechat: the retry after {what} in a repair failed: {}", super::net::redact(&format!("{err:?}")));
-            }
+    /// A 429 in a repair, as rule 7 says (docs 07 §5): the `Limiter` counted it and holds every
+    /// request until its full Retry-After has passed, and the rest of the repair is not asked
+    /// for. What is left is one retry, kept in [`Live::gap`] (one slot, so however often the
+    /// stream is lost meanwhile, one is kept): the open conversation's newest page, which brings
+    /// what the gap held there, or with nothing open the repair again. The socket thread makes
+    /// it when it next wakes after the Retry-After ([`Live::retry_gap`]: at the next event, or
+    /// when the open poll ends, so on a quiet stream up to one poll's length later, never
+    /// sooner); it never waits inside the repair, so the live stream goes on. A 429 on the
+    /// retry is counted too, so the account says it was slowed; nothing more is tried.
+    fn limited_in_repair(&self, what: &str, open: Option<String>, first: bool) {
+        tracing::info!("googlechat: {what} in a repair was limited");
+        if first {
+            *self.gap() = Some(open.map_or(Gap::Repair, Gap::Page));
         }
     }
 
     /// One catch-up call, with no wait of its own after a 429 (`Api::rpc_once`): the 429 is
-    /// answered to the repair, which counts it. Each event in its
+    /// answered to the repair. Each event in its
     /// reply (field 2, envelopes as positional arrays with the binary envelope's field numbers)
     /// goes the way a stream event goes.
     fn catch_up(&self, method: &str, space: Option<&str>, body: String) -> CaughtUp {
@@ -674,7 +668,7 @@ impl Live {
         self.save_cookies();
         let reply = match text.and_then(|text| arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))) {
             Ok(reply) => reply,
-            Err(CallError::Limited { retry_after }) => return CaughtUp::Limited(retry_after),
+            Err(CallError::Limited { .. }) => return CaughtUp::Limited,
             Err(err) => {
                 self.close(&err);
                 tracing::info!("googlechat: {method} failed: {}", super::net::redact(&format!("{err:?}")));
@@ -711,15 +705,9 @@ impl Live {
                 Failure::SignedOut(why)
             }
             CallError::NeedsAttention(why) => self.attention(&why),
-            // At a connect (the page, the listing, chooseServer): counted as in the ladder, and
-            // waited out before `keep_connected` may try again.
-            CallError::Limited { retry_after } => {
-                self.limited();
-                if self.ctx.pause(retry_after) {
-                    return Failure::Dropped("stopped".to_owned());
-                }
-                Failure::Dropped("Google Chat asked us to slow down".to_owned())
-            }
+            // At a connect (the page, the listing, chooseServer): the `Limiter` counted it, and
+            // the next connect holds until its Retry-After has passed.
+            CallError::Limited { retry_after } => Failure::Dropped(format!("Google Chat asked for a pause of {} s", retry_after.as_secs())),
             CallError::Dropped(why) | CallError::Refused(_, why) | CallError::Restart(why) => Failure::Dropped(why),
         }
     }
@@ -1084,7 +1072,7 @@ mod tests {
             ctx,
             watches: WatchIds::default(),
             held: Mutex::default(),
-            limits: AtomicU32::new(0),
+            gap: Mutex::default(),
             warmed: AtomicBool::new(false),
         };
         (adapter, live, inbox)

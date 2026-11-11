@@ -95,8 +95,8 @@ pub struct Partner {
 
 /// The listing refresh that starts a repair (live findings 2, V11): `paginated_world` with field
 /// 9 = 1, as the browser sends it after a reconnect. Its reply also holds a fresh registration at
-/// field 10, answered so the channel's next session uses it. A 429 is not waited out here: the
-/// repair counts it with the ladder's (rule 7).
+/// field 10, answered so the channel's next session uses it. A 429 is not waited out here
+/// (`Api::rpc_once`): the `Limiter` counts it, and the repair leaves one retry (rule 7).
 pub fn renewed_listing(api: &Api, ctx: &Context) -> Result<(Listed, Option<Registration>), CallError> {
     let text = api.rpc_once(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
     let value = arrays::reply(&text).map_err(refused)?;
@@ -140,7 +140,7 @@ pub fn name_direct(ctx: &Context, conversation_id: &str, name: &str) -> rusqlite
 }
 
 /// One one-section `paginated_world` call. Only the socket thread lists, so a 429 is not waited
-/// out here: the adapter counts it with the connect's others (rule 7).
+/// out here (`Api::rpc_once`): the `Limiter` counts it and the socket thread waits (rule 7).
 fn fetch(api: &Api, me: &str) -> Result<World, CallError> {
     let text = api.rpc_once(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), false))?;
     let value = arrays::reply(&text).map_err(refused)?;

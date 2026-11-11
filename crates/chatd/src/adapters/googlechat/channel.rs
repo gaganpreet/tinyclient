@@ -29,14 +29,16 @@
 //!
 //! Every request a session makes (chooseServer, init, each GET, a forward POST, `refreshCreds`,
 //! the terminate POST) first checks the account's [`Shut`]: once Google signed the account out or
-//! asked for a browser, a session made from that `Api` sends nothing more.
+//! asked for a browser, a session made from that `Api` sends nothing more. It also asks the
+//! account's [`Limiter`]: inside a Retry-After (a 429 on either thread) it sends nothing and
+//! answers `Limited`, and each 429 or answer it gets is noted there (`http`, rule 7).
 //!
 //! Wire shapes are from our two captures (live findings V5-V10, live findings 3 F1-F10). Values
 //! whose place the captures showed but not their meaning are marked [U]: field 9 of a resumed
 //! watch, and chooseServer's field 2, which is left out.
 
 use super::boot::{self, Registration};
-use super::http::{Api, CallError, Halt, Shut};
+use super::http::{Api, CallError, Halt, Limiter, Shut};
 use super::schema::{self, ConversationRef, Event, WireView};
 use super::arrays;
 use crate::adapters::Context;
@@ -158,6 +160,9 @@ pub struct Channel {
     stop: Arc<Stop>,
     /// The account's shut state (`Api::shut`); `None` in a unit test with no `Api`.
     shut: Option<Arc<Shut>>,
+    /// The account's Retry-After and 429 count (`Api::limiter`); `None` in a unit test with no
+    /// `Api`.
+    limiter: Option<Arc<Limiter>>,
     base: String,
     region: String,
     key: String,
@@ -209,7 +214,7 @@ impl Channel {
     /// `resume`, the watch goes on from that point; `again` marks a chooseServer after a lost
     /// session, as the browser marks its retries (field 3 = now).
     pub fn open(api: &Api, registration: &Registration, watches: &WatchIds, resume: Option<Resume>, again: bool) -> Result<Channel, CallError> {
-        let result = Channel::build(api.base(), api.browser_headers(), registration, watches, timing(), resume, again, api.halt(), Some(api.shut()));
+        let result = Channel::build(api.base(), api.browser_headers(), registration, watches, timing(), resume, again, api.halt(), Some(api.shut()), Some(api.limiter()));
         if let Ok(channel) = &result {
             let cookies: Vec<&str> = channel.cookies.iter().map(String::as_str).collect();
             if !cookies.is_empty() {
@@ -233,7 +238,7 @@ impl Channel {
         resume: Option<Resume>,
         again: bool,
     ) -> Result<Channel, CallError> {
-        Channel::build(base, headers, registration, watches, timing, resume, again, None, None)
+        Channel::build(base, headers, registration, watches, timing, resume, again, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments, reason = "one private constructor behind open and open_at")]
@@ -247,6 +252,7 @@ impl Channel {
         again: bool,
         halt: Option<Arc<dyn Halt>>,
         shut: Option<Arc<Shut>>,
+        limiter: Option<Arc<Limiter>>,
     ) -> Result<Channel, CallError> {
         let stop = Arc::new(Stop::default());
         if let Some(halt) = halt {
@@ -262,6 +268,7 @@ impl Channel {
             agent,
             stop,
             shut,
+            limiter,
             base: base.trim_end_matches('/').to_owned(),
             region: region(&registration.path),
             key: registration.key.clone(),
@@ -434,6 +441,12 @@ impl Channel {
         self.forward(&[remove_watch(old)])
     }
 
+    /// True while a long poll is open or events are waiting: `next` then sends nothing before it
+    /// has something to answer.
+    pub fn polling(&self) -> bool {
+        self.poll.is_some() || !self.early.is_empty()
+    }
+
     /// Where the events watch is in the stream, for the next session's init. `None` until the
     /// watch was accepted or a watermark came.
     pub fn resume_point(&self) -> Option<Resume> {
@@ -505,9 +518,18 @@ impl Channel {
         self.sid.clear();
     }
 
-    /// `Err` with the reason when the account is shut and no request may leave.
+    /// `Err` with the reason when no request may leave: the account is shut, or a Retry-After is
+    /// running.
     fn refused(&self) -> Result<(), CallError> {
-        self.shut.as_ref().map_or(Ok(()), |shut| shut.check())
+        self.shut.as_ref().map_or(Ok(()), |shut| shut.check())?;
+        self.limiter.as_ref().map_or(Ok(()), |limiter| limiter.check())
+    }
+
+    /// Notes what a request that was sent came back with (a 429, or an answer that worked).
+    fn note<T>(&self, result: &Result<T, CallError>) {
+        if let Some(limiter) = &self.limiter {
+            limiter.note(result);
+        }
     }
 
     fn channel_url(&self, query: &[(&str, String)]) -> String {
@@ -623,6 +645,12 @@ impl Channel {
 
     fn long_poll(&mut self, attempt: u32) -> Result<Poll, CallError> {
         self.refused()?;
+        let result = self.send_poll(attempt);
+        self.note(&result);
+        result
+    }
+
+    fn send_poll(&mut self, attempt: u32) -> Result<Poll, CallError> {
         let url = self.channel_url(&[
             ("VER", VER.into()),
             ("gsessionid", self.gsessionid.clone()),
@@ -678,6 +706,19 @@ impl Channel {
         what: &str,
     ) -> Result<String, CallError> {
         self.refused()?;
+        let result = self.send_post(url, content_type, extra, body, what);
+        self.note(&result);
+        result
+    }
+
+    fn send_post(
+        &mut self,
+        url: &str,
+        content_type: &str,
+        extra: &[(&'static str, &str)],
+        body: String,
+        what: &str,
+    ) -> Result<String, CallError> {
         let mut request = self.agent.post(url).header("Content-Type", content_type);
         for (name, value) in self.http_headers(false) {
             request = request.header(name, &value);
@@ -774,8 +815,8 @@ pub fn reconnect(api: &Api, registration: &mut Registration, now_s: i64, watches
 
 /// A fresh registration without loading the page: `paginated_world` with field 9 = 1, whose reply
 /// holds one at field 10 (live findings 2, V11; live findings 3, D3). Also answers the reply's
-/// message as JSON text, a listing as current as the page's. A 429 is not waited out here: the
-/// caller's ladder counts it with the others.
+/// message as JSON text, a listing as current as the page's. A 429 is not waited out here
+/// (`Api::rpc_once`): the `Limiter` counts it, and the ladder waits before it tries again.
 pub fn renew(api: &Api) -> Result<(Registration, String), CallError> {
     let text = api.rpc_once(schema::PAGINATED_WORLD, None, schema::paginated_world(&api.locale(), true))?;
     let reply = arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))?;
@@ -1665,7 +1706,7 @@ mod tests {
         let (base, seen) = standard(vec![]);
         let shut = Arc::new(Shut::default());
         let mut channel =
-            Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, Some(shut.clone())).unwrap();
+            Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, Some(shut.clone()), None).unwrap();
         assert_eq!(all(&seen).len(), 3, "chooseServer, init and the first poll");
         // The command thread meets a lost sign-in while the poll is open.
         shut.close(&CallError::SignedOut("fake".into()));
@@ -1678,11 +1719,45 @@ mod tests {
         channel.refresh_creds();
         channel.terminate();
         // A new session from the same account: no chooseServer, no init.
-        let again = Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, true, None, Some(shut));
+        let again = Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, true, None, Some(shut), None);
         assert!(matches!(again, Err(CallError::SignedOut(_))));
         std::thread::sleep(Duration::from_millis(200));
         let sent: Vec<String> = all(&seen).into_iter().map(|call| format!("{} {}", call.method, call.path)).collect();
         assert!(sent.is_empty(), "requests after the account was shut: {sent:?}");
+    }
+
+    #[test]
+    fn inside_a_retry_after_a_session_sends_nothing_and_a_429_starts_one() {
+        let (base, seen) = standard(vec![]);
+        let limiter = Arc::new(Limiter::default());
+        let mut channel =
+            Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, None, Some(limiter.clone())).unwrap();
+        assert_eq!(all(&seen).len(), 3, "chooseServer, init and the first poll");
+        // The command thread met a 429 while the poll was open.
+        limiter.note::<()>(&Err(CallError::Limited { retry_after: Duration::from_secs(30) }));
+        channel.poll = None;
+        channel.token = Some("AAAAfak1".into());
+        let quiet = |result: Result<(), CallError>| matches!(result, Err(CallError::Limited { retry_after }) if retry_after > Duration::from_secs(25));
+        // The next poll, a forward POST, refreshCreds and the terminate POST send nothing.
+        assert!(quiet(channel.pump(&never).map(drop)));
+        assert!(quiet(channel.forward(&[typing_watch(2, "AAAAfake01")])));
+        channel.refresh_creds();
+        channel.terminate();
+        // A new session from the same account: no chooseServer, no init.
+        let again = Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, true, None, None, Some(limiter.clone()));
+        assert!(quiet(again.map(drop)));
+        std::thread::sleep(Duration::from_millis(200));
+        let sent: Vec<String> = all(&seen).into_iter().map(|call| format!("{} {}", call.method, call.path)).collect();
+        assert!(sent.is_empty(), "requests inside the Retry-After: {sent:?}");
+
+        // A 429 on a channel request starts the quiet time for every other request.
+        let (base, _) = fake(Box::new(|_, stream| {
+            let _ = write!(stream, "HTTP/1.1 429 X\r\nRetry-After: 9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }));
+        let limiter = Arc::new(Limiter::default());
+        let limited = Channel::build(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false, None, None, Some(limiter.clone()));
+        assert!(matches!(limited, Err(CallError::Limited { retry_after }) if retry_after == Duration::from_secs(9)));
+        assert!(limiter.quiet().is_some_and(|left| left > Duration::from_secs(8)));
     }
 
     #[test]
