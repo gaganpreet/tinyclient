@@ -7,8 +7,10 @@
 //! when a test tells it to. Nothing here reaches Google, the keychain or the real support
 //! directory.
 //!
-//! The tests at the top check the fake itself. The rest start chatd against it. Those still
-//! ignored need more than the core adapter does yet, or wait long in real time; each says why.
+//! The tests at the top check the fake itself. The rest start chatd against it, none ignored:
+//! the waits that are long in real time are shortened in a scratch directory
+//! (`TINYCLIENT_GOOGLECHAT_QUIET_MS` for the 60 s silence) or driven by the fake (a poll the
+//! server ends, a registration made long ago).
 //!
 //! What this proves is that the adapter does what its notes say against payloads shaped like our
 //! own capture of the web client. It proves nothing about Google Chat itself.
@@ -16,10 +18,10 @@
 #[path = "support/googlechat_fake.rs"]
 mod fake;
 
-use fake::{field, int, Fake, Page as FakePage, Poll, Push, Reply, ADA, BO, DM_ADA, FERNHILL, HANDLE, HIDDEN, INVITED, KEY, LOCALE, ME, ME_NAME, ORCHARD, REGISTRATION};
+use fake::{field, int, Fake, Page as FakePage, Poll, Push, Reply, ADA, BO, CHANNEL_TOKEN, DM_ADA, FERNHILL, HANDLE, HIDDEN, INVITED, KEY, LOCALE, ME, ME_NAME, ORCHARD, REGISTRATION};
 use protocol::{
     read_frame, write_frame, AccountKey, Change, ChatStream, Conversation, ConversationKind, Key, Link, Message, Network, Page, Request, Response,
-    SendState, SignInInput, SignInStep,
+    SendState, SignInInput, SignInStep, Watching,
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -178,7 +180,8 @@ fn the_fake_channel_hands_out_a_session_and_frames_what_it_pushes() {
     assert_eq!(chosen[0], "fakeGSESSION0001");
 
     // The init POST: the first watch rides in the form, the SID comes back framed (V6).
-    let watch = format!(r#"[[["7",["1794387600000000",null,null,[9,5],null,[["user-targeted-changes"],[1],[[["userTargeted"],["{HANDLE}"],["events"]]]],null,1,1]]]]"#);
+    // A fresh events watch as captured (live findings 3, F2): numbers, 8 and 9 = 0, 1, and a tail.
+    let watch = format!(r#"[[[7,[1794387600000000,null,null,[9,5],null,[["user-targeted-changes"],[null,1],[[["userTargeted"],["{HANDLE}"],["events"]]]],null,0,1],null,1]]]"#);
     let form = format!("count=1&ofs=0&req0___data__={}", watch.replace('"', "%22").replace(',', "%2C").replace('[', "%5B").replace(']', "%5D"));
     let channel = fake::channel_path();
     let init = fake::request(&fake.base, "POST", &format!("{channel}?VER=8&gsessionid=fakeGSESSION0001&key={KEY}&RID=12345&CVER=22&zx=abc&t=1"), &[], &form);
@@ -186,13 +189,14 @@ fn the_fake_channel_hands_out_a_session_and_frames_what_it_pushes() {
     assert_eq!(length.parse::<usize>().unwrap(), json.len());
     assert_eq!(serde_json::from_str::<Value>(json).unwrap(), json!([[0, ["c", "fakeS001", "", 8, 15, 30000]]]));
 
-    // The long poll: the frame at id 1, the watch accepted, then whatever is pushed.
+    // The long poll: the token at id 1, the watch accepted from its field 1, then whatever is pushed.
     let target = |aid: u64| format!("{channel}?VER=8&gsessionid=fakeGSESSION0001&key={KEY}&RID=rpc&SID=fakeS001&AID={aid}&CI=0&TYPE=xmlhttp&zx=def&t=1");
     let mut poll = Poll::open(&fake.base, &target(0), &[]);
     assert_eq!(poll.status, 200);
     assert_eq!(poll.next().unwrap()[0][0], 1);
     let accepted = poll.next().unwrap();
     assert_eq!((accepted[0][0].as_u64(), accepted[0][1].pointer("/0/0/0/0").and_then(Value::as_str)), (Some(2), Some("7")));
+    assert_eq!(accepted[0][1].pointer("/0/0/0/1/0/0"), Some(&json!("1794387600000000")));
 
     fake.push_message(ORCHARD, "fakeMsg0101", ADA, "New beds arrive Tuesday.");
     let event = poll.next().unwrap();
@@ -715,6 +719,7 @@ fn idle_is_one_open_poll_and_nothing_else() {
     assert_eq!(world.fake.rpcs().len(), rpcs, "an idle session made an RPC: {:?}", world.fake.rpcs().last().map(|call| call.path.clone()));
     assert!(world.fake.rpc("heartbeat").is_empty(), "a heartbeat was sent");
     assert!(world.fake.forwards().is_empty(), "a forward POST was sent while idle");
+    assert!(world.fake.refresh_creds().is_empty(), "refreshCreds while the poll was held: only a poll the server ends brings one");
     assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len()), (chosen, inits));
     // The batches keep the one poll open: no new GET for each one.
     assert_eq!(world.fake.polls().len(), polls, "the poll was opened again while data was flowing");
@@ -722,32 +727,78 @@ fn idle_is_one_open_poll_and_nothing_else() {
 }
 
 #[test]
-fn silence_ends_the_poll_and_a_new_one_carries_the_same_sid_and_aid() {
+fn silence_ends_the_poll_within_the_deadline_and_a_new_one_carries_the_same_sid_and_aid() {
     let world = World::start();
     world.ready();
+    world.settled(Duration::from_secs(2));
+    // (The settle may already have outlasted one deadline; what counts is from this byte on.)
+    let before = world.fake.aid();
     world.fake.push_noop();
-    world.until("the noop to be read", || (world.fake.aid() >= 3).then_some(()));
+    world.until("the noop to be read", || (world.fake.aid() > before).then_some(()));
     let aid = world.fake.aid();
     let polls = world.fake.polls().len();
+    let rpcs = world.fake.rpcs().len();
+    let quiet_from = Instant::now();
 
-    // No byte at all: the read deadline (60 s, or TINYCLIENT_GOOGLECHAT_QUIET_MS) ends the poll.
-    let again = world.within(Duration::from_secs(75), "a new long poll", || world.fake.polls().get(polls).cloned());
+    // No byte at all: the read deadline (60 s; 3 s here through TINYCLIENT_GOOGLECHAT_QUIET_MS)
+    // ends the poll, and the next one opens within a read tick of it.
+    let again = world.within(Duration::from_secs(8), "a new long poll after the silence", || world.fake.polls().get(polls).cloned());
+    assert!(quiet_from.elapsed() >= Duration::from_millis(2500), "the poll was given up before the deadline");
     assert_eq!(again.param("SID").as_deref(), Some("fakeS001"));
     assert_eq!(again.param("AID"), Some(aid.to_string()));
+    assert_eq!(again.param("t").as_deref(), Some("1"));
     assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len(), world.fake.bootstraps().len()), (1, 1, 1));
-
-    // A clean end of the GET is the same: a new GET on the same session.
-    world.fake.end_poll();
-    let after = world.until("another long poll", || world.fake.polls().get(polls + 1).cloned());
-    assert_eq!(after.param("SID").as_deref(), Some("fakeS001"));
-    assert_eq!(world.fake.choose_servers().len(), 1);
+    // Our own deadline is not the server ending the poll: no refreshCreds, and no /api call.
+    sleep(Duration::from_millis(500));
+    assert!(world.fake.refresh_creds().is_empty(), "a silence brought refreshCreds");
+    assert_eq!(world.fake.rpcs().len(), rpcs);
+    assert_eq!(world.status().unwrap().link, Link::Connected);
 }
 
 #[test]
-fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing_once() {
+fn a_poll_the_server_ends_is_replaced_at_once_on_the_same_sid_with_one_refresh_creds() {
     let world = World::start();
     world.ready();
-    world.settled(Duration::from_secs(1));
+    world.settled(Duration::from_secs(2));
+    let (polls, rpcs) = (world.fake.polls().len(), world.fake.rpcs().len());
+    let aid = world.fake.aid();
+
+    // The server ends the poll (it does every ~4 min, live findings 2 V8): a new GET at once,
+    // same SID and AID, no new session, then one refreshCreds with the session's token.
+    let ended = Instant::now();
+    world.fake.end_poll();
+    let again = world.within(Duration::from_secs(2), "the poll to be replaced at once", || world.fake.polls().get(polls).cloned());
+    assert!(ended.elapsed() < Duration::from_secs(2));
+    assert_eq!((again.param("SID").as_deref(), again.param("AID")), (Some("fakeS001"), Some(aid.to_string())));
+    let refresh = world.within(Duration::from_secs(2), "refreshCreds", || world.fake.refresh_creds().pop());
+    assert!(refresh.at >= again.at, "refreshCreds went out before the poll was replaced");
+    assert_eq!(refresh.json(), json!([CHANNEL_TOKEN]));
+    assert_eq!((refresh.param("key").as_deref(), refresh.param("gsessionid").as_deref(), refresh.param("SID")), (Some(KEY), Some("fakeGSESSION0001"), None));
+    assert!(refresh.header("content-type").is_some_and(|kind| kind.starts_with("application/json+protobuf")));
+    assert!(refresh.header("x-framework-xsrf-token").is_none());
+
+    // A second end soon after: replaced again, and no second refreshCreds so soon.
+    world.fake.end_poll();
+    let after = world.within(Duration::from_secs(2), "the poll to be replaced again", || world.fake.polls().get(polls + 1).cloned());
+    assert_eq!(after.param("SID").as_deref(), Some("fakeS001"));
+    sleep(Duration::from_secs(1));
+    assert_eq!(world.fake.refresh_creds().len(), 1);
+    assert_eq!((world.fake.choose_servers().len(), world.fake.inits().len(), world.fake.rpcs().len()), (1, 1, rpcs));
+    assert!(world.fake.forwards().is_empty() && world.fake.rpc("heartbeat").is_empty());
+    world.fake.push_message(DM_ADA, "fakeMsg0151", ADA, "Still on the same session.");
+    world.until("a message on the replaced poll", || world.messages(&ours(DM_ADA)).into_iter().find(|message| message.id == "fakeMsg0151"));
+}
+
+#[test]
+fn a_lost_session_is_chosen_again_and_resumes_the_stream_with_no_page_and_no_repair() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(2));
+    // A watermark batch on the events watch: the point the next session resumes from.
+    let mark = fake::now_us();
+    world.fake.push(Push::Data(fake::watermark_at("1", mark)));
+    world.until("the watermark to be read", || (world.fake.aid() >= 3).then_some(()));
+    let rpcs = world.fake.rpcs().len();
 
     world.fake.lose_session();
     world.until("a new session", || (world.fake.inits().len() == 2 && world.fake.polling()).then_some(()));
@@ -758,14 +809,16 @@ fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing
     let current = world.fake.polls().last().unwrap().clone();
     assert_eq!((current.param("SID").as_deref(), current.param("gsessionid").as_deref()), (Some("fakeS002"), Some("fakeGSESSION0002")));
 
-    // Gap repair (design §5.6): one listing refresh, in the browser's four-section form (live
-    // findings 3, D1), each section a page of 30.
-    let refresh = world.until("the listing refresh", || world.fake.rpc("paginated_world").pop());
-    let sections = refresh.field(2).and_then(|sections| sections.as_array().cloned()).unwrap_or_default();
-    assert_eq!(sections.len(), 4);
-    assert!(sections.iter().all(|section| field(section, 1).and_then(int) == Some(30)));
+    // chooseServer again carries the time at field 3 (live findings 2, V10).
+    let chosen = world.fake.choose_servers()[1].json();
+    assert!(field(&chosen, 3).and_then(Value::as_i64).is_some_and(|at| (fake::now_us() - at).abs() < 60_000_000), "{chosen}");
+    // The init resumes the same watch from the watermark: id 1, field 1 = it, 8 and 9 = 1, 2.
+    assert_eq!(world.fake.inits()[1].added_watches(), [(1, mark, 1, 2)]);
+
+    // The resume was accepted, so nothing was missed: no listing, no catch-up, no page.
     world.settled(Duration::from_secs(2));
-    assert_eq!(world.fake.rpc("paginated_world").len(), 1);
+    assert_eq!(world.fake.rpcs().len(), rpcs, "a resumed session made /api calls: {:?}", world.fake.rpcs().last().map(|call| call.path.clone()));
+    assert!(world.fake.forwards().is_empty());
     assert_eq!(world.status().unwrap().link, Link::Connected);
 
     // Delivery works on the new session.
@@ -774,16 +827,31 @@ fn a_lost_session_starts_a_new_one_without_a_page_load_and_refreshes_the_listing
 }
 
 #[test]
-fn a_refused_choose_server_loads_the_page_once_for_a_fresh_registration() {
+fn a_refused_choose_server_renews_the_registration_with_one_call_and_loads_the_page_only_when_that_fails() {
     let world = World::start();
     world.ready();
     world.settled(Duration::from_secs(1));
 
+    // Refused once: the registration is renewed with paginated_world (field 9 = 1, live findings
+    // 2 change 9), and chooseServer works with the one in its field 10. No page.
     world.fake.refuse_choose_server(1);
     world.fake.lose_session();
-    world.until("a new session after a new page", || (world.fake.inits().len() == 2 && world.fake.polling()).then_some(()));
+    world.until("a new session after the renewal", || (world.fake.inits().len() == 2 && world.fake.polling()).then_some(()));
+    assert_eq!(world.fake.bootstraps().len(), 1, "a page was loaded although the renewal worked");
+    assert_eq!(world.fake.choose_servers().len(), 3);
+    let renewals = world.fake.rpc("paginated_world");
+    assert_eq!(renewals.len(), 1);
+    assert_eq!(renewals[0].field(9).and_then(|renew| int(&renew)), Some(1));
+    world.settled(Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("paginated_world").len(), 1, "the renewal's listing was asked for again");
+
+    // Refused twice: the renewal does not help, so one new page.
+    world.fake.refuse_choose_server(2);
+    world.fake.lose_session();
+    world.until("a new session after a new page", || (world.fake.inits().len() == 3 && world.fake.polling()).then_some(()));
     assert_eq!(world.fake.bootstraps().len(), 2, "one new page, not more");
-    assert_eq!(world.fake.choose_servers().len(), 3, "refused once, then asked again after the page");
+    assert_eq!(world.fake.choose_servers().len(), 6, "refused, renewed, refused, page, chosen");
+    assert_eq!(world.fake.rpc("paginated_world").len(), 2);
     // After the new page, RPCs carry its token and count from 1 again (V3).
     world.fake.push_message(FERNHILL, "fakeMsg0301", BO, "Anyone seen my gloves?");
     world.until("the message", || world.messages(&ours(FERNHILL)).into_iter().find(|message| message.id == "fakeMsg0301"));
@@ -792,6 +860,110 @@ fn a_refused_choose_server_loads_the_page_once_for_a_fresh_registration() {
     assert_eq!(send.header("x-framework-xsrf-token"), Some("fakeXSRF0002"));
     let after: Vec<u32> = world.fake.rpcs().iter().filter(|call| call.header("x-framework-xsrf-token") == Some("fakeXSRF0002")).filter_map(fake::Call::counter).collect();
     assert!(after.contains(&1), "c did not start again at 1 after the new page: {after:?}");
+}
+
+#[test]
+fn a_registration_past_its_ttl_is_renewed_with_paginated_world_and_no_page() {
+    let fake = Fake::start();
+    // The page's registration was made 4000 s ago; it lives 3600 s.
+    fake.set_registration_age(4000);
+    let world = World::on(fake, Some(fake::session_json(agent())), &[]);
+    world.ready();
+    world.settled(Duration::from_secs(2));
+
+    // TTL is looked at only when the ladder reaches it: connecting used the page's as it was.
+    assert_eq!(world.fake.choose_servers().len(), 1);
+    world.fake.lose_session();
+    world.until("a new session on a renewed registration", || (world.fake.inits().len() == 2 && world.fake.polling()).then_some(()));
+    // No chooseServer with the old registration, no page: one paginated_world with field 9 = 1.
+    assert_eq!((world.fake.bootstraps().len(), world.fake.choose_servers().len()), (1, 2));
+    let renewal = world.until("the renewal", || world.fake.rpc("paginated_world").pop());
+    assert_eq!(renewal.field(9).and_then(|renew| int(&renew)), Some(1));
+    assert!(renewal.at < world.fake.choose_servers()[1].at, "chooseServer went before the renewal");
+    let sections = renewal.field(2).and_then(|sections| sections.as_array().cloned()).unwrap_or_default();
+    assert_eq!(sections.len(), 4, "the browser's four-section refresh (live findings 3, D1)");
+    assert!(sections.iter().all(|section| field(section, 1).and_then(int) == Some(30)));
+    world.settled(Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("paginated_world").len(), 1, "the listing was asked for again after the renewal");
+    assert!(world.fake.rpc("list_topics").iter().all(|call| call.at < renewal.at), "a history page was asked for after the renewal");
+    assert_eq!(world.status().unwrap().link, Link::Connected);
+
+    // The renewed registration is fresh: the next lost session needs no renewal.
+    world.fake.lose_session();
+    world.until("another new session", || (world.fake.inits().len() == 3 && world.fake.polling()).then_some(()));
+    world.settled(Duration::from_secs(1));
+    assert_eq!((world.fake.bootstraps().len(), world.fake.choose_servers().len(), world.fake.rpc("paginated_world").len()), (1, 3, 1));
+    world.fake.push_message(DM_ADA, "fakeMsg0251", ADA, "Renewed.");
+    world.until("a message on the renewed registration", || world.messages(&ours(DM_ADA)).into_iter().find(|message| message.id == "fakeMsg0251"));
+}
+
+#[test]
+fn a_refused_resume_replaces_the_watch_and_catches_up_the_user_and_the_open_conversation_once_each() {
+    let world = World::start();
+    world.ready();
+    let fernhill = ours(FERNHILL);
+    world.until("Fernhill's page", || Some(world.messages(&fernhill)).filter(|messages| !messages.is_empty()));
+    // Fernhill is on screen, and a message there gives the revision the catch-up starts from.
+    world.ask(Request::Watch(Watching { conversation: Some(fernhill.clone()), ..Watching::default() }));
+    world.fake.push_message(FERNHILL, "fakeMsg0501", BO, "Before the gap.");
+    world.until("the message before the gap", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0501"));
+    world.settled(Duration::from_secs(2));
+    let pages = world.fake.rpc("list_topics").len();
+
+    // While there is no session: a message in the open conversation, one in a direct message,
+    // and Orchard read on another device. None of it comes on the stream.
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0502", ADA, "Said in the gap.");
+    world.fake.miss_message(DM_ADA, "fakeMsg0503", ADA, "Also in the gap.");
+    world.fake.miss_read(ORCHARD);
+    world.fake.lose_session();
+
+    // The resume is refused (live findings 2, V10): one forward POST removes watch 1 and adds a
+    // fresh events watch, id 2, from now, with 8 and 9 = 0, 1.
+    let forward = world.until("the watch to be replaced", || world.fake.forwards().pop());
+    assert_eq!(forward.removed_watches(), [1]);
+    let added = forward.added_watches();
+    assert_eq!(added.len(), 1);
+    assert_eq!((added[0].0, added[0].2, added[0].3), (2, 0, 1));
+    assert!((fake::now_us() - added[0].1).abs() < 60_000_000);
+    assert_eq!(forward.form().get("ofs").map(String::as_str), Some("1"));
+
+    // Then the catch-up (live findings 2, V11): the listing with field 9 = 1, catch_up_user,
+    // catch_up_group for the open conversation, in that order, once each.
+    let group = world.until("catch_up_group", || world.fake.rpc("catch_up_group").pop());
+    world.settled(Duration::from_secs(2));
+    let (worlds, users, groups) = (world.fake.rpc("paginated_world"), world.fake.rpc("catch_up_user"), world.fake.rpc("catch_up_group"));
+    assert_eq!((worlds.len(), users.len(), groups.len()), (1, 1, 1), "each repair call once");
+    let (listing, user) = (&worlds[0], &users[0]);
+    assert_eq!(listing.field(9).and_then(|renew| int(&renew)), Some(1));
+    assert!(forward.at <= listing.at && listing.at < user.at && user.at < group.at, "out of order");
+
+    let range = |call: &fake::Call, at: u32| {
+        let range = call.field(at).unwrap();
+        (field(&range, 1).and_then(Value::as_i64).expect("from, a number"), field(&range, 2).and_then(Value::as_i64).expect("to, a number"))
+    };
+    let (from, to) = range(user, 1);
+    assert!(from < to && to <= fake::now_us(), "user range {from}..{to}");
+    assert_eq!((user.field(2), user.field(3), user.field(4)), (Some(json!(2000)), Some(json!(2000)), Some(json!([8]))));
+    assert!(user.header("x-goog-chat-space-id").is_none());
+    let (from, to) = range(&group, 2);
+    assert!(from < to, "group range {from}..{to}");
+    assert_eq!(group.field(1), Some(json!([[FERNHILL]])));
+    assert_eq!((group.field(3), group.field(4), group.field(5)), (Some(json!(500)), Some(json!(500)), Some(json!([1, 78]))));
+    assert_eq!(group.header("x-goog-chat-space-id"), Some(FERNHILL));
+
+    // What was missed is here, from the catch-up replies alone: no history page was asked for.
+    let caught = world.until("the message in the open conversation", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0502"));
+    assert_eq!((caught.text.as_str(), caught.sender.id.as_str()), ("Said in the gap.", ADA));
+    world.until("the message in the direct message", || world.messages(&ours(DM_ADA)).into_iter().find(|message| message.id == "fakeMsg0503"));
+    world.until("Orchard read elsewhere", || world.conversation(&ours(ORCHARD)).filter(|row| row.unread == 0));
+    assert_eq!(world.fake.rpc("list_topics").len(), pages, "a history page was asked for although the catch-up was complete");
+    assert_eq!(world.fake.bootstraps().len(), 1);
+    assert_eq!(world.status().unwrap().link, Link::Connected);
+
+    // Events now come on the fresh watch.
+    world.fake.push_message(FERNHILL, "fakeMsg0504", BO, "After the gap.");
+    world.until("a message on the fresh watch", || world.messages(&fernhill).into_iter().find(|message| message.id == "fakeMsg0504"));
 }
 
 #[test]
@@ -914,8 +1086,18 @@ fn nothing_secret_reaches_the_log() {
     world.until("the send", || world.fake.rpc("create_topic").pop());
     world.fake.script("list_topics", Reply::error(403, 7));
     world.messages(&ours(ORCHARD));
+    // A poll the server ends (refreshCreds), then a lost session whose resume is refused (the
+    // forward POST and the catch-up).
+    world.fake.end_poll();
+    world.until("refreshCreds", || world.fake.refresh_creds().pop());
+    world.ask(Request::Watch(Watching { conversation: Some(ours(FERNHILL)), ..Watching::default() }));
+    world.fake.push_message(FERNHILL, "fakeMsg0601", BO, "Before the gap.");
+    world.until("the message before the gap", || world.messages(&ours(FERNHILL)).into_iter().find(|message| message.id == "fakeMsg0601"));
+    world.fake.refuse_resume(true);
+    world.fake.miss_message(FERNHILL, "fakeMsg0602", ADA, "In the gap.");
     world.fake.lose_session();
     world.until("a new session", || (world.fake.inits().len() == 2).then_some(()));
+    world.until("the catch-up", || world.fake.rpc("catch_up_group").pop());
     sleep(Duration::from_millis(500));
 
     let log = world.stderr();

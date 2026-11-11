@@ -30,9 +30,13 @@ which came from a real account. Every person, space, id, time, token and cookie 
 | `challenge.html` | A verify-it's-you page: no `WIZ_global_data` | design §3.3 item 3 |
 
 What the fake (`tests/support/googlechat_fake.rs`) builds in code instead of reading from a file,
-because it depends on the request: the `create_topic`, `mark_group_readstate` and `chooseServer`
-replies, the channel's frames, and the binary event envelopes (base64 inside the frame, payloads at
-field 8 with the kind at payload field 12, V8 and V22).
+because it depends on the request: the `create_topic`, `mark_group_readstate`, `chooseServer` and
+`refreshCreds` replies, the channel's frames (the token, a watch accepted from its field 1 or its
+resume refused, watermark batches), the binary event envelopes (base64 inside the frame, payloads
+at field 8 with the kind at payload field 12, V8 and V22), and the catch-up replies (`dfe.cu.cu`,
+the same envelopes as positional arrays, live findings 2 V11). The live `paginated_world` reply is
+`world.json` with the user revision set to now and what a test marked as missed applied; with
+field 9 = 1 it also carries `registration.json` at field 10.
 
 `ds:0` nests as live findings 3 (E2) found it: element 3 is the page's own listing request and
 its `dfe.w.pw` reply, whose field 10 is `dfe.cr.rr`; `dfe.uset.gus` is element 7's second entry.

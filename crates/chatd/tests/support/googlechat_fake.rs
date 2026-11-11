@@ -2,8 +2,9 @@
 //!
 //! One HTTP/1.1 server stands in for every path the adapter uses (design-v2 §6.2): the bootstrap
 //! page `GET /`, the RPCs `POST /u/0/api/<method>?c=<n>`, and the realtime service under
-//! `/punctual/prod-04-us/`: `v1/chooseServer`, and on `multi-watch/channel` the init POST, the
-//! long-poll GET and the forward POST. `TINYCLIENT_GOOGLECHAT_API` points the adapter at it.
+//! `/punctual/prod-04-us/`: `v1/chooseServer`, `v1/refreshCreds`, and on `multi-watch/channel`
+//! the init POST, the long-poll GET and the forward POST. `TINYCLIENT_GOOGLECHAT_API` points the
+//! adapter at it.
 //!
 //! The shapes follow our own capture of the web client (research/live-findings.md, V1-V16).
 //! Every value is invented: the people, spaces, ids, times, tokens and cookies. The fixtures
@@ -85,6 +86,10 @@ pub fn xsrf(n: u32) -> String {
     format!("fakeXSRF{n:04}")
 }
 
+/// The 8-character token of each session's `[[null,null,[S8]]]` frame, which `refreshCreds`
+/// sends back (live findings 2).
+pub const CHANNEL_TOKEN: &str = "fakeS8ab";
+
 /// The `gsessionid` the n-th chooseServer hands out, from 1.
 pub fn gsessionid(n: u32) -> String {
     format!("fakeGSESSION{n:04}")
@@ -101,7 +106,7 @@ pub fn secrets() -> Vec<String> {
     for n in 1..=9 {
         all.extend([xsrf(n), gsessionid(n), sid(n)]);
     }
-    all.extend([KEY.to_owned(), "fakeWZ0001".to_owned(), "fake1PSIDTS0002".to_owned(), "fakeSIDCC0002".to_owned(), "fake3PSIDTS0002".to_owned()]);
+    all.extend([KEY.to_owned(), CHANNEL_TOKEN.to_owned(), "fakeWZ0001".to_owned(), "fake1PSIDTS0002".to_owned(), "fakeSIDCC0002".to_owned(), "fake3PSIDTS0002".to_owned()]);
     all
 }
 
@@ -192,7 +197,7 @@ impl Call {
         let at = match self.rpc()? {
             "list_topics" => 8,
             "create_topic" => 5,
-            "mark_group_readstate" | "get_group" => 1,
+            "mark_group_readstate" | "get_group" | "catch_up_group" => 1,
             _ => return None,
         };
         conversation_id(&self.field(at)?)
@@ -212,6 +217,36 @@ impl Call {
 
     pub fn is_choose_server(&self) -> bool {
         self.method == "POST" && self.path == choose_server_path()
+    }
+
+    pub fn is_refresh_creds(&self) -> bool {
+        self.method == "POST" && self.path == format!("/punctual/{REGION}/v1/refreshCreds")
+    }
+
+    /// The events watch an init or forward POST adds, as `(id, field 1, field 8, field 9)`, from
+    /// its `req<n>___data__` maps (live findings 3, F2).
+    pub fn added_watches(&self) -> Vec<(i64, i64, i64, i64)> {
+        let form = self.form();
+        let mut found = Vec::new();
+        for n in 0..8 {
+            let Some(map) = form.get(&format!("req{n}___data__")).and_then(|data| serde_json::from_str::<Value>(data).ok()) else { continue };
+            let spec = &map[0][0][1];
+            if spec.is_array() {
+                let number = |at: usize| spec.get(at).and_then(int).unwrap_or(0);
+                found.push((map[0][0][0].as_i64().unwrap_or(-1), number(0), number(7), number(8)));
+            }
+        }
+        found
+    }
+
+    /// The watch ids a forward POST removes (`[[[n,null,[]]]]`).
+    pub fn removed_watches(&self) -> Vec<i64> {
+        let form = self.form();
+        (0..8)
+            .filter_map(|n| form.get(&format!("req{n}___data__")).and_then(|data| serde_json::from_str::<Value>(data).ok()))
+            .filter(|map| map[0][0][1].is_null())
+            .filter_map(|map| map[0][0][0].as_i64())
+            .collect()
     }
 
     pub fn is_bootstrap(&self) -> bool {
@@ -358,6 +393,22 @@ pub enum Push {
     End,
 }
 
+/// An event the client missed while it had no session: answered by `catch_up_user` (every one)
+/// and `catch_up_group` (those of the conversation asked about), and shown in the listing.
+#[derive(Clone, Debug)]
+struct Missed {
+    conversation: String,
+    user: String,
+    /// The event's time and its revision, µs.
+    at: i64,
+    /// The payload as a positional array (kind at field 12).
+    payload: Value,
+    /// A message by someone else: the listing counts it unread and moves the conversation's time.
+    message: bool,
+    /// A read up to `at`: the listing shows the conversation read.
+    read: bool,
+}
+
 /// The realtime session the fake is holding.
 #[derive(Debug, Default)]
 struct Channel {
@@ -396,6 +447,11 @@ pub struct Fake {
     channel: Mutex<Channel>,
     /// How many long polls are open now (0 or 1 for a well-behaved client).
     open_polls: AtomicU32,
+    /// Refuse to resume a watch on the next init (live findings 2, V10: after a long outage).
+    refuse_resume: AtomicBool,
+    /// How old the registration in a page is, in seconds (to test its TTL).
+    registration_age: Mutex<i64>,
+    missed: Mutex<Vec<Missed>>,
 }
 
 impl Fake {
@@ -415,6 +471,9 @@ impl Fake {
             echo: AtomicBool::new(true),
             channel: Mutex::default(),
             open_polls: AtomicU32::new(0),
+            refuse_resume: AtomicBool::new(false),
+            registration_age: Mutex::new(0),
+            missed: Mutex::default(),
         });
         let serving = fake.clone();
         std::thread::spawn(move || {
@@ -460,6 +519,48 @@ impl Fake {
 
     pub fn forwards(&self) -> Vec<Call> {
         self.calls().into_iter().filter(Call::is_forward).collect()
+    }
+
+    pub fn refresh_creds(&self) -> Vec<Call> {
+        self.calls().into_iter().filter(Call::is_refresh_creds).collect()
+    }
+
+    /// The next init that asks to resume a watch is refused for it, as after a long outage.
+    pub fn refuse_resume(&self, refuse: bool) {
+        self.refuse_resume.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Pages made from now on carry a registration made `seconds` ago.
+    pub fn set_registration_age(&self, seconds: i64) {
+        *self.registration_age.lock().unwrap() = seconds;
+    }
+
+    /// A message posted while the client had no session: it is not pushed on the stream, only
+    /// kept for the catch-up calls and the listing. Its time is now.
+    pub fn miss_message(&self, conversation: &str, id: &str, author: &str, text: &str) {
+        let at = now_us();
+        let message = WireMessage { conversation, id, author, created: at, text, client_id: id, system: false };
+        self.missed.lock().unwrap().push(Missed {
+            conversation: conversation.to_owned(),
+            user: author.to_owned(),
+            at,
+            payload: payload_posted_json(&message),
+            message: author != ME,
+            read: false,
+        });
+    }
+
+    /// The conversation was read on another device while the client had no session.
+    pub fn miss_read(&self, conversation: &str) {
+        let at = now_us();
+        self.missed.lock().unwrap().push(Missed {
+            conversation: conversation.to_owned(),
+            user: ME.to_owned(),
+            at,
+            payload: payload_read_json(conversation, at),
+            message: false,
+            read: true,
+        });
     }
 
     /// True while a long poll is open.
@@ -612,6 +713,9 @@ impl Fake {
         if call.is_choose_server() {
             return self.choose_server(call);
         }
+        if call.is_refresh_creds() {
+            return self.refresh(call);
+        }
         if call.is_init() {
             return self.init(call);
         }
@@ -641,7 +745,8 @@ impl Fake {
             return html(fixture("signin.html"));
         }
         let n = self.bootstraps.fetch_add(1, Ordering::SeqCst) + 1;
-        html(bootstrap_page(&xsrf(n), now_us() / 1_000_000))
+        let age = *self.registration_age.lock().unwrap();
+        html(bootstrap_page(&xsrf(n), now_us() / 1_000_000 - age))
     }
 
     fn current_xsrf(&self) -> String {
@@ -663,7 +768,9 @@ impl Fake {
             return reply;
         }
         match method {
-            "paginated_world" => Reply::rpc(fixture("world.json").trim()),
+            "paginated_world" => Reply::rpc(&self.world(call.field(9).and_then(|renew| int(&renew)) == Some(1)).to_string()),
+            "catch_up_user" => self.catch_up(call, None),
+            "catch_up_group" => self.catch_up(call, call.conversation()),
             "list_topics" => {
                 let id = call.conversation().unwrap_or_default();
                 let text = match id.as_str() {
@@ -694,6 +801,65 @@ impl Fake {
             }
             _ => Reply::error(404, 5),
         }
+    }
+
+    /// The listing as the server holds it now: `world.json`, with the user revision (field 3) now,
+    /// each missed message counted and dated in its entry, each missed read shown read, and, when
+    /// the call asked to renew (field 9 = 1), a fresh registration at field 10 with the same
+    /// handle (live findings 2, V11).
+    fn world(&self, renew: bool) -> Value {
+        let mut world: Value = serde_json::from_str(&fixture("world.json")).unwrap();
+        let items = world.as_array_mut().unwrap();
+        // The tag is element 0, so field n is element n.
+        items[3] = json!([now_us().to_string()]);
+        for missed in self.missed.lock().unwrap().iter() {
+            let entries = items[4].as_array_mut().unwrap();
+            let Some(entry) = entries.iter_mut().find(|entry| conversation_id(&entry[0]).as_deref() == Some(missed.conversation.as_str())) else { continue };
+            let at = missed.at.to_string();
+            if missed.message {
+                entry[1] = json!([at.clone()]);
+                entry[2] = at.clone().into();
+                let unread = entry[3][3].as_i64().unwrap_or(0);
+                entry[3][3] = (unread + 1).into();
+            }
+            if missed.read {
+                entry[3][1] = at.into();
+                entry[3][3] = 0.into();
+            }
+        }
+        if renew {
+            let registration = fixture("registration.json").replace("{{CREATED_S}}", &(now_us() / 1_000_000).to_string());
+            items.resize(11, Value::Null);
+            items[10] = serde_json::from_str(&registration).unwrap();
+        }
+        world
+    }
+
+    /// `catch_up_user` / `catch_up_group` (live findings 2, V11): the missed events whose revision
+    /// is in `(from, to]` of field 1 (user) or 2 (group), as envelopes in positional form with the
+    /// binary envelope's field numbers, at reply field 2; field 3 = 1 (complete); the group reply
+    /// also has 4 = `[1]`. [U] That the user's catch-up holds messages of every conversation, as
+    /// the user's stream does, is our reading: the capture's held none.
+    fn catch_up(&self, call: &Call, conversation: Option<String>) -> Reply {
+        let range = call.field(if conversation.is_some() { 2 } else { 1 }).unwrap_or(Value::Null);
+        let (from, to) = (field(&range, 1).and_then(int).unwrap_or(0), field(&range, 2).and_then(int).unwrap_or(i64::MAX));
+        let envelopes: Vec<Value> = self
+            .missed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|missed| missed.at > from && missed.at <= to)
+            .filter(|missed| conversation.as_ref().is_none_or(|id| *id == missed.conversation))
+            .map(|missed| {
+                let revision = json!([missed.at.to_string(), (missed.at - 1).to_string()]);
+                json!([conversation_ref(&missed.conversation), null, null, null, [missed.user, 0], revision, revision, [missed.payload]])
+            })
+            .collect();
+        let mut reply = vec![json!("dfe.cu.cu"), Value::Null, Value::Array(envelopes), json!(1)];
+        if conversation.is_some() {
+            reply.push(json!([1]));
+        }
+        Reply::rpc(&Value::Array(reply).to_string())
     }
 
     /// `create_topic` (V16): the client's 11-character id in field 7 becomes the message id,
@@ -743,16 +909,30 @@ impl Fake {
         channel.gsessionid.is_some() && call.param("gsessionid") == channel.gsessionid && call.param("key").as_deref() == Some(KEY)
     }
 
-    /// The init POST (V6): the first watch rides in the form; the SID comes back in the body.
+    /// `refreshCreds` (live findings 2): `["<the session's token>"]` on the current gsessionid,
+    /// with no SID. Answered `[]`. [U] What a wrong one gets was not seen; a 400 here.
+    fn refresh(&self, call: &Call) -> Reply {
+        let current = self.channel.lock().unwrap().gsessionid.clone();
+        let right = call.param("key").as_deref() == Some(KEY) && call.param("gsessionid") == current && call.param("SID").is_none();
+        if !right || call.json() != json!([CHANNEL_TOKEN]) {
+            return Reply::new(400, "text/html; charset=UTF-8", "Bad Request");
+        }
+        Reply::new(200, "application/json+protobuf; charset=UTF-8", "[]")
+    }
+
+    /// The init POST (V6): the first watch rides in the form; the SID comes back in the body. A
+    /// watch with field 8 = 1 asks to resume from its field 1 (live findings 2, V10); it is
+    /// accepted from there, or refused after `refuse_resume`.
     fn init(&self, call: &Call) -> Reply {
         if !self.session_matches(call) || call.param("VER").as_deref() != Some("8") {
             return Reply::new(400, "text/html; charset=UTF-8", "Unknown SID");
         }
         let n = self.inits.fetch_add(1, Ordering::SeqCst) + 1;
         let session = sid(n);
-        let watch = call.form().get("req0___data__").and_then(|data| serde_json::from_str::<Value>(data).ok())
-            .and_then(|data| data.pointer("/0/0/0").cloned())
-            .and_then(|id| id.as_str().map(str::to_owned).or_else(|| id.as_i64().map(|id| id.to_string())));
+        let added = call.added_watches();
+        let watch = added.first().map(|(id, ..)| id.to_string());
+        let (from, resumed) = added.first().map_or((now_us(), false), |(_, from, f8, _)| (*from, *f8 == 1));
+        let refused = resumed && self.refuse_resume.swap(false, Ordering::SeqCst);
         {
             let mut channel = self.channel.lock().unwrap();
             channel.sid = Some(session.clone());
@@ -762,24 +942,39 @@ impl Fake {
             if let Some((_, poll)) = channel.poll.take() {
                 let _ = poll.send(Push::End);
             }
-            // What the first poll carries before any event (V8): the frame at array id 1, and
-            // the watch accepted.
-            let accepted = json!([[[[watch.unwrap_or_else(|| "1".to_owned()), [["fakeAccept1"]]]]]]);
-            let first = json!([[null, null, ["fakeS8ab"]]]);
-            channel.queued.push_front(Push::Data(accepted));
-            channel.queued.push_front(Push::Data(first));
+            // What the first poll carries before any event (V8): the token at array id 1, and the
+            // watch accepted from its start (its field 1), or its resume refused.
+            let watch = watch.unwrap_or_else(|| "1".to_owned());
+            let answer = if refused { refused_watch(&watch) } else { accepted_watch(&watch, from) };
+            channel.queued.push_front(Push::Data(answer));
+            channel.queued.push_front(Push::Data(json!([[null, null, [CHANNEL_TOKEN]]])));
         }
         let body = json!([[0, ["c", session, "", 8, 15, 30000]]]).to_string();
         Reply::new(200, "application/javascript; charset=utf-8", frame_text(&body))
     }
 
-    /// A forward POST (V7): adds or removes watches. Answered `[1,<last array id>,7]`.
+    /// A forward POST (V7): adds or removes watches. Answered `[1,<last array id>,7]`; then the
+    /// stream says each removal (`[T,null,[[]]]`) and each acceptance (live findings 2, V10). An
+    /// added watch on the user's events becomes the watch events come on.
     fn forward(&self, call: &Call) -> Reply {
-        let channel = self.channel.lock().unwrap();
-        if channel.lost || call.param("SID") != channel.sid || call.param("gsessionid") != channel.gsessionid {
-            return Reply::new(400, "text/html; charset=UTF-8", "Unknown SID");
+        let body = {
+            let mut channel = self.channel.lock().unwrap();
+            if channel.lost || call.param("SID") != channel.sid || call.param("gsessionid") != channel.gsessionid {
+                return Reply::new(400, "text/html; charset=UTF-8", "Unknown SID");
+            }
+            if call.body.contains("user-targeted-changes") {
+                if let Some((id, ..)) = call.added_watches().first() {
+                    channel.watch = Some(id.to_string());
+                }
+            }
+            json!([1, channel.aid, 7]).to_string()
+        };
+        for id in call.removed_watches() {
+            self.push(Push::Data(json!([[[[id.to_string(), null, [[]]]]]])));
         }
-        let body = json!([1, channel.aid, 7]).to_string();
+        for (id, from, ..) in call.added_watches() {
+            self.push(Push::Data(accepted_watch(&id.to_string(), from)));
+        }
         Reply::new(200, "application/javascript; charset=utf-8", frame_text(&body))
     }
 
@@ -992,6 +1187,8 @@ pub fn ds0(created_s: i64) -> Value {
     // The tag is element 0, so field 10 is element 10.
     items.resize(11, Value::Null);
     items[10] = registration;
+    // The user revision is the time the page is made, as a server's is now.
+    items[3] = json!([now_us().to_string()]);
     let settings: Value = serde_json::from_str(&fixture("settings.json")).unwrap();
     let request = json!([null, [[30]], null, [4, 2, 5, 6, 7, 3, 8], null, null, null, null, 0]);
     json!([null, null, [request, world], null, null, null, [null, settings]])
@@ -999,7 +1196,21 @@ pub fn ds0(created_s: i64) -> Value {
 
 /// A watermark batch on the events watch (live findings 2): what an idle poll carries every 20 s.
 pub fn watermark(watch: &str) -> Value {
-    json!([[[[watch, [null, null, [now_us().to_string()]]]]]])
+    watermark_at(watch, now_us())
+}
+
+pub fn watermark_at(watch: &str, at: i64) -> Value {
+    json!([[[[watch, [null, null, [at.to_string()]]]]]])
+}
+
+/// A watch accepted from `from`, its start watermark (live findings 2, V8).
+pub fn accepted_watch(watch: &str, from: i64) -> Value {
+    json!([[[[watch, [[from.to_string()]]]]]])
+}
+
+/// A watch whose resume was refused (live findings 2, V8): field 5 = `[[1]]`.
+pub fn refused_watch(watch: &str) -> Value {
+    json!([[[[watch, [null, null, null, null, [[1]]]]]]])
 }
 
 // Event envelopes: binary protobuf, base64 inside the JSON frame (V8, V22).
@@ -1166,6 +1377,22 @@ impl WireMessage<'_> {
 pub fn payload_posted(message: &WireMessage) -> Vec<u8> {
     let posted = Proto::new().message(1, message.proto()).varint(4, message.created).varint(6, 1);
     Proto::new().message(6, posted).varint(12, 6).finish()
+}
+
+/// The same payload as a positional array, as a catch-up reply holds it (live findings 2, V11).
+pub fn payload_posted_json(message: &WireMessage) -> Value {
+    let mut payload = vec![Value::Null; 12];
+    payload[5] = json!([message.json(), null, null, message.created.to_string(), null, 1]);
+    payload[11] = 6.into();
+    Value::Array(payload)
+}
+
+/// A payload of kind 3 as a positional array.
+pub fn payload_read_json(conversation: &str, micros: i64) -> Value {
+    let mut payload = vec![Value::Null; 12];
+    payload[2] = json!([conversation_ref(conversation), micros.to_string()]);
+    payload[11] = 3.into();
+    Value::Array(payload)
 }
 
 /// A payload of kind 3, the conversation read on another device: 1 conversation, 2 time.
