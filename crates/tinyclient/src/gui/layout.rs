@@ -56,15 +56,15 @@ pub fn rail_width() -> f32 {
 pub const TOP_BAR: f32 = 52.;
 /// Networks in the order the rail lists them. The rail, the first-run list, the Add menu, the
 /// phone's sign-in list and the settings pages are built from this one, so a network that does
-/// not work yet stays out of all of them: Google Chat goes here, after Messages, when
-/// `adapters::googlechat` is joined and `supported` says so. Two places use `Network::ALL`
+/// not work yet stays out of all of them. Two places use `Network::ALL`
 /// instead: the switcher's narrowing (`slack mara`) and the order of the people search's
 /// per-account results and "Asking …" notes. Neither offers a network: narrowing only filters
 /// the user's own results, and the people search only sorts accounts the user has, so a network
 /// with no account shows in neither.
-pub const NETWORK_ORDER: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
+pub const NETWORK_ORDER: [Network; 8] =
+    [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::GoogleChat, Network::Tiny];
 /// The networks tinyclient signs in to today. The others are shown as coming later.
-pub const AVAILABLE: [Network; 7] = NETWORK_ORDER;
+pub const AVAILABLE: [Network; 8] = NETWORK_ORDER;
 
 /// Lets a strip of chrome move the window, as a title bar would. Windows does it all itself
 /// from the drag area: move, snap, double-click to maximize, the window menu. Elsewhere a press
@@ -1396,9 +1396,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn google_chat_is_in_no_list_until_it_works() {
-        assert!(!NETWORK_ORDER.contains(&Network::GoogleChat));
-        assert!(!AVAILABLE.contains(&Network::GoogleChat));
+    fn google_chat_comes_after_messages_and_signs_in_only_on_a_computer() {
+        let at = |network| NETWORK_ORDER.iter().position(|n| *n == network);
+        assert_eq!(at(Network::GoogleChat), at(Network::Messages).map(|messages| messages + 1));
+        assert!(AVAILABLE.contains(&Network::GoogleChat));
+        // Its sign-in runs the desktop's browser helper, which a phone does not have.
         assert!(!crate::gui::signin::welcome::phone_networks().any(|network| network == Network::GoogleChat));
     }
 

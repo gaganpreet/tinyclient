@@ -4,7 +4,7 @@
 
 # tinyclient
 
-**One native app for Slack, Discord, Telegram, Teams, Signal, and Messages. Small, local, and open source.**
+**One native app for Slack, Discord, Telegram, Teams, Signal, Messages, and Google Chat. Small, local, and open source.**
 
 [![CI](https://github.com/TinyComms/tinyclient/actions/workflows/ci.yml/badge.svg)](https://github.com/TinyComms/tinyclient/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/TinyComms/tinyclient)](https://github.com/TinyComms/tinyclient/releases/latest)
@@ -19,7 +19,7 @@
 
 </div>
 
-tinyclient is a chat client written in Rust. It signs in to Slack, Discord, Telegram, Microsoft Teams, Signal, and Android Messages, and shows them in one window with one design. It runs on your machine. It talks to each of those networks directly. There is no tinyclient server, and nothing you type is sent to one. You can add [Tiny servers](https://github.com/TinyComms/tinyserver) you already run. That sign-in talks only to the server and, in your browser, the OpenID Connect provider that server uses. It is built for macOS, Linux, and Windows.
+tinyclient is a chat client written in Rust. It signs in to Slack, Discord, Telegram, Microsoft Teams, Signal, Android Messages, and Google Chat, and shows them in one window with one design. It runs on your machine. It talks to each of those networks directly. There is no tinyclient server, and nothing you type is sent to one. You can add [Tiny servers](https://github.com/TinyComms/tinyserver) you already run. That sign-in talks only to the server and, in your browser, the OpenID Connect provider that server uses. It is built for macOS, Linux, and Windows.
 
 The project is early. The goal is a client that is a pleasure to use and does everything the official apps do, on every network, while staying small. Talk with us on [Discord](https://discord.gg/kJHK7BNvJP), or [come help](#contributing).
 
@@ -47,7 +47,7 @@ The official apps are several copies of a browser. tinyclient is one small daemo
 - **No telemetry.** No analytics, no usage pings, no crash upload. A panic is written, with credentials redacted, to a `crash.log` on your disk and nowhere else. About once an hour the window asks GitHub whether a newer release exists. That request sends only `User-Agent: tinyclient/<version>`. With automatic install on, the new copy is checked against the release's `SHA256SUMS` and replaces this one when you quit.
 - **Small, with budgets.** Every feature has a memory, speed, and idle-CPU budget it must pass, measured from outside the process ([`docs/product/07-budgets-and-risk.md`](docs/product/07-budgets-and-risk.md)). The target for the whole product, idle and signed in to four networks, is **150 MB**. The budget for idle `chatd` is about one wakeup a second.
 - **Calls cost nothing until you make one.** Voice runs in its own process, `mediad`, for the length of a call, and again as `mediad --play` while a voice message plays. No audio process is running the rest of the time.
-- **Native, not Electron.** The window is [GPUI](https://github.com/zed-industries/zed), Zed's UI framework. Slack, Discord, and Teams sign in inside `tinyclient-login`, a separate process that exits when you are in. Signal, Telegram, and Messages sign in in the main window. Messages also opens Chrome, Edge, or Chromium for the Google account. A Tiny server's sign-in opens in your own browser.
+- **Native, not Electron.** The window is [GPUI](https://github.com/zed-industries/zed), Zed's UI framework. Slack, Discord, and Teams sign in inside `tinyclient-login`, a separate process that exits when you are in. Signal, Telegram, and Messages sign in in the main window. Messages and Google Chat also open Chrome, Edge, or Chromium for the Google account. A Tiny server's sign-in opens in your own browser.
 - **Never acts for you.** No adapter sends a reaction, edit, friend request, or presence change you did not ask for. A conversation is marked read only when the window is active, the conversation is open, and the message is on screen. Telegram's own rules still send a read receipt and a typing indicator when you read and when you type. Signal sends those only as your Signal settings allow.
 
 Sizes of a macOS arm64 release build, measured 2026-10-14. Later releases have not been measured again.
@@ -71,6 +71,7 @@ Latest tagged release: [v0.2.35](https://github.com/TinyComms/tinyclient/release
 | **Telegram** | QR code from your phone, or a phone number and code, plus a 2FA password | Chats, folders, topics, photos, pins. Saved Messages is your own notes. | Text, files, reactions, edit, delete, mute, leave | Calls open in Telegram. Secret chats are not supported. |
 | **Signal** | Linked as a device. Scan a QR code from your phone. | Direct and group chats, replies, mentions, reactions, edits, deletes. Photos and files appear as a labelled line. Nothing from before the link. Your own chat is **Note to Self**, including messages sent from your phone. | Text, replies, reactions, edit and delete your own | Not built |
 | **Messages** | A Google account in Chrome, Edge, or Chromium, then the emoji on your Android phone. A QR code when the phone still shows a scanner. The phone stays the account and has to stay online. | Texts in the chats the phone already has. Photos are shown. Video, audio, and other files are named and can be opened. | Text, one file at a time, reactions. A large photo may be sent as a smaller copy. | Opens in Messages on the phone |
+| **Google Chat** | A Google account in Chrome, Edge, or Chromium. | Spaces, group conversations, and direct messages, live. Older history as you scroll. Files are not shown yet. | Text, read marks | Meet links open in the browser |
 | **Tiny server** | A code from an invite, or the server address, then your browser and that server's OpenID Connect provider. More than one server. | Rooms and who is in each, people with presence, text channels and direct messages, invites, roles, and the audit log when your account may see them. | Text, replies, files, reactions, edit, delete, a direct message from a profile, typing in a direct message. Make, rename, and delete rooms, invite, change roles, and the moderation that server allows. A server that scans files holds the send until the scan settles. | Join a room's call with audio when the server has it on, over UDP or, where UDP is blocked, ICE-TCP. Mute, deafen, see who is speaking, and leave. Echo cancellation, noise suppression, and automatic gain default on. End-to-end encryption when the server runs it. Camera and screen share on a room that allows video: one picture in, a share or the active speaker's camera. The camera and the screen work on Windows, macOS, Linux, Android, and iOS. On a server without audio, joining only takes a seat. |
 
 A few behaviours that are easy to miss:
@@ -350,7 +351,7 @@ That leaves Signal out. Sign-in then says this build was made without Signal. Th
 
 ## Try it without an account
 
-`TINYCLIENT_DIR` moves the socket, database, media cache, and logs to a directory you choose. chatd does not read or write the system credential store while it is set. Discord, Slack, Teams, and Messages sign-in is refused unless `TINYCLIENT_LOGIN` names a helper. A session cannot be saved. Use a scratch directory for development.
+`TINYCLIENT_DIR` moves the socket, database, media cache, and logs to a directory you choose. chatd does not read or write the system credential store while it is set. Discord, Slack, Teams, Messages, and Google Chat sign-in is refused unless `TINYCLIENT_LOGIN` names a helper. A session cannot be saved. Use a scratch directory for development.
 
 `--seed-demo` fills that directory with invented data and serves it: Discord, two Slack workspaces (Harbor Labs and Fernhill Collective), Telegram, Teams, Signal, and a Tiny server named Night Shift. `#showcase`, in Moss & Lichen, holds one of every kind of message. There is no network behind it (`crates/chatd/src/demo/adapter.rs`). The Tiny server's own requests are answered in-process.
 
@@ -519,6 +520,7 @@ tinyclient is an independent project. It is not made or endorsed by Slack, Disco
 - **Telegram.** Telegram welcomes third-party clients. Its rules mean read receipts and typing indicators are always sent. Secret chats are not supported. A build carries the Telegram app id of whoever built it.
 - **Signal.** Links as one more device, like Signal Desktop, using Signal's own libsignal through presage. It never registers a phone number. It receives what arrives after it is linked, and signing out removes the device.
 - **Messages.** Pairs this computer to Google Messages on an Android phone, the same kind of pairing messages.google.com uses. Google does not publish this protocol and can change it. The phone is the account: it has to stay online, and a text is sent through it. This is not iMessage, and it is not a second phone number.
+- **Google Chat.** Signs in with the cookies of a real Google sign-in in Chrome and talks to the services the Chat web client uses. Google does not publish them for personal use and can change them. Google's public Chat API is for apps and needs an organization's approval, so it is not used. tinyclient sends no activity reports: Google may show you as away while only tinyclient is open. A Workspace account follows its organization's policy.
 - **A Tiny server.** Optional. Someone runs it for their own community. tinyclient is its app. tinyclient.io does not run it, does not take its credentials, and does not proxy its messages. There is no official app and no third-party terms of the kind above.
 
 ## Contributing

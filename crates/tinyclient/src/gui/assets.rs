@@ -18,6 +18,7 @@ assets!(
     "networks/microsoft-teams.svg",
     "networks/signal.svg",
     "networks/messages.svg",
+    "networks/google-chat.svg",
     "networks/tiny.svg",
     "networks/tiny-mark.svg",
     // The phone's call screen (`gui/call/phone`).
@@ -193,7 +194,6 @@ pub fn network_asset(network: Network, points: f32) -> SharedString {
         Network::Teams => "microsoft-teams",
         Network::Signal => "signal",
         Network::Messages => "messages",
-        // Not in `ASSETS` yet, so it draws nothing until its mark is added.
         Network::GoogleChat => "google-chat",
         Network::Tiny => "tiny",
     };
