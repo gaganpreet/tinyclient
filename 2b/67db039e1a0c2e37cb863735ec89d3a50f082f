@@ -1,0 +1,31 @@
+crates/chatd/tests/googlechat.rs
+  s_df8053a480300c::t_3bcaed1102ba83 1177-1239
+docs/architecture.md
+  s_df8053a480300c::t_35706d8cac52cc 443-446
+crates/chatd/tests/support/googlechat_fake.rs
+  s_df8053a480300c::t_252f201e30ea6f 447-448,476,617-621,1012-1020
+crates/chatd/src/adapters/googlechat.rs
+  s_df8053a480300c::t_ec288a11408815 510-511
+  s_df8053a480300c::t_2d737277ac7e2d 401-422
+  s_df8053a480300c::t_4d8c2db97fb4db 232-242
+  s_df8053a480300c::t_1245134f5e4c0b 449-455
+  s_df8053a480300c::t_b9785f8ebe8e91 541-544,558-564,573-575,577-580,590-604,608-611,615,620,628
+crates/chatd/src/adapters/googlechat/sync.rs
+  s_df8053a480300c::t_4d8c2db97fb4db 98-99,101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2b67db039e1a0c2e37cb863735ec89d3a50f082f",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
