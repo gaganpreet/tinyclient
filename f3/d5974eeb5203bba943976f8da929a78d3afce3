@@ -1,0 +1,52 @@
+e2e/scenarios/googlechat-signin-send/fixtures/world.json
+  s_df8053a480300c::t_0b36ae5a63cba4 1-7
+e2e/scenarios/googlechat-signin-send/fixtures/topics.AAAAfakeD1.json
+  s_df8053a480300c::t_0b36ae5a63cba4 1-4
+e2e/scenarios/googlechat-signin-send/drive.linux.sh
+  s_df8053a480300c::t_bfa3f665c89a38 1-9
+e2e/scenarios/googlechat-signin-send/drive.macos.sh
+  s_df8053a480300c::t_bfa3f665c89a38 1-9
+e2e/scenarios/googlechat-signin-send/fake_chat.py
+  s_df8053a480300c::t_bcd560d0cb0f23 1-153,155-518,520-610
+  s_df8053a480300c::t_6aedc86b8c9247 519
+  s_df8053a480300c::t_2987d5227fd550 154
+e2e/scenarios/googlechat-signin-send/fixtures/registration.json
+  s_df8053a480300c::t_0b36ae5a63cba4 1
+e2e/scenarios/googlechat-signin-send/drive.py
+  s_df8053a480300c::t_3e662cd9b1302f 29
+  s_df8053a480300c::t_b07c220c41151c 420-422
+  s_df8053a480300c::t_eadc8d277181d8 505-509
+  s_df8053a480300c::t_74ee4ed17c29b2 1-28,30-419,423-504,510-519
+e2e/scenarios/googlechat-signin-send/drive.windows.ps1
+  s_df8053a480300c::t_bfa3f665c89a38 1-17
+e2e/scenarios/googlechat-signin-send/scenario.json
+  s_df8053a480300c::t_bfa3f665c89a38 1-12
+crates/chatd/tests/googlechat.rs
+  s_df8053a480300c::t_54a87783d8959d 1331-1344
+e2e/scenarios/googlechat-signin-send/fixtures/bootstrap.html
+  s_df8053a480300c::t_0b36ae5a63cba4 1-6
+e2e/scenarios/googlechat-signin-send/fixtures/settings.json
+  s_df8053a480300c::t_0b36ae5a63cba4 1
+e2e/scenarios/googlechat-signin-send/fixtures/topics.AAAAfake02.json
+  s_df8053a480300c::t_0b36ae5a63cba4 1-5
+e2e/lab/platforms/mac/helper/main.swift
+  s_df8053a480300c::t_f6d652c5665fab 77-78
+e2e/scenarios/googlechat-signin-send/fixtures/topics.AAAAfake01.json
+  s_df8053a480300c::t_0b36ae5a63cba4 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f3d5974eeb5203bba943976f8da929a78d3afce3",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
