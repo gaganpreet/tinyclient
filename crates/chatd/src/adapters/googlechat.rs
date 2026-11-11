@@ -2,62 +2,633 @@
 //! and Workspace accounts, with the cookies of a real browser sign-in and the services the Chat
 //! web client itself uses. One adapter is one Google account.
 //!
-//! Not built yet. This file and the files under `googlechat/` hold the signatures the parts are
-//! built against, so they can be written side by side. Until the parts are joined here, `start`
-//! refuses, `supported` is false and the shell does not offer the network, so no user reaches a
-//! stub.
+//! Google documents none of this for user accounts. The public Chat API is for apps and service
+//! accounts, and it cannot act as a signed-in person without OAuth scopes an organisation has to
+//! grant. What follows comes from our own captures of the web client (the main source) and from a
+//! clean-room protocol specification (facts only, written by people who did not write this code).
+//! The research notes grade each fact: seen in our capture, two clients agree, one client, or
+//! unclear.
+//!
+//! Bootstrap: `GET https://chat.google.com/`. The page's `WIZ_global_data` gives the XSRF token
+//! and our numeric account id; its inline data gives the first conversation listing and the
+//! realtime registration record (`boot.rs`). So connecting costs no listing call.
+//!
+//! RPC: `POST /u/0/api/<method>?c=<n>`, JSON positional arrays both ways, `)]}'` before each
+//! reply, a type tag at element 0, and `er` for an error (`http.rs`, `arrays.rs`, `schema.rs`).
+//!
+//! Live events: Google's `/punctual/` multi-watch service on WebChannel (`channel.rs`):
+//! `chooseServer` gives a session, one init POST carries the one watch held (events for this
+//! user), then one long-poll GET at a time. The server ends each poll after about four minutes
+//! and a watermark arrives every 20 s, so a 60 s silence means a dead link.
+//!
+//! What we do not send: the web client's `heartbeat` call. It reports whether the user is active
+//! (field 2 is 1 while the page sees input and 2 after half an hour without), and our second
+//! capture showed a message arriving 846 s after the last one, so delivery does not depend on it.
+//! See [`SEND_HEARTBEAT`].
+//!
+//! Sign-in: `tinyclient-login googlechat` opens Chrome on Google's own sign-in page in a fresh
+//! private profile, waits for chat.google.com, keeps every cookie the browser would send there,
+//! and closes the browser (`signin.rs`). Cookies Google rotates are merged back from every
+//! Set-Cookie and saved.
+//!
+//! Built: the listing, history (newest page and scrolling up), live messages, sending text, read
+//! marks. Not built: thread replies, edits, deletes and reactions from here, typing, files,
+//! names of people the listing does not name, presence and calls.
+//!
+//! For tests (`tests/googlechat.rs`), read through `net::address`: `TINYCLIENT_GOOGLECHAT_API`
+//! replaces https://chat.google.com (bootstrap, /api, /punctual). The session comes from
+//! `TINYCLIENT_SESSION_GOOGLECHAT`.
 
-// The parts below are not called from here until they are joined, so the compiler would call
-// every one of them dead. Each `allow` goes when its module is used.
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod arrays;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod boot;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod channel;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod convert;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod http;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod ids;
-#[allow(dead_code, reason = "not called until attachments are built")]
+#[allow(dead_code, reason = "attachments are built in a later stage")]
 mod media;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
+#[allow(dead_code, reason = "names of people the listing does not name wait on a live check (V23)")]
 mod people;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod schema;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod send;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod session;
 pub mod signin;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod sync;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod wire;
 
-use super::{Command, Context, Signed};
+use super::{keep_connected, serve_commands, About, Command, Context, Failure, Members, Signed};
+use boot::Registration;
+use channel::{Channel, WatchIds};
+use http::{Api, CallError};
+use protocol::{Capabilities, Link, Message};
+use schema::{ArrayView, ConversationRef, Event, EventKind, Source};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use sync::Cursor;
 
-/// Said wherever a user could reach the network before it works.
-const NOT_BUILT: &str = "Google Chat is not built yet";
+/// The account's name until the session names it.
+const NAME: &str = "Google Chat";
+
+/// The web client's `heartbeat` RPC is never sent. It is a presence report, not something
+/// delivery needs (live findings 2, V9). A choice the user can revisit: were it ever wanted, the
+/// honest value is "idle" (field 2 = 2), sent after a user action, never on a timer.
+const SEND_HEARTBEAT: bool = false;
+
+/// After the live session is lost, the next attempt waits this long, doubling each time it
+/// fails, up to [`RESTART_CEILING`], with up to a quarter more at random so many clients never
+/// retry in step. The browser doubles from about 1 s up to about 8 minutes (live findings 2,
+/// V10); 300 s is a choice the user can revisit.
+const RESTART_FIRST: Duration = Duration::from_secs(1);
+const RESTART_CEILING: Duration = Duration::from_secs(300);
+
+/// The pause after a history page, to stay well inside Google's limits (design §5.7).
+const PACE: Duration = Duration::from_millis(1500);
+/// The most unread conversations warmed at connect (design §5.7).
+const WARM_MOST: usize = 5;
+/// The most previews asked for in one `Previews` command, one a second.
+const PREVIEWS_MOST: usize = 5;
+const PREVIEW_GAP: Duration = Duration::from_secs(1);
+/// The most conversations whose cursors and newest message time are held. The listing itself is
+/// capped at 2000 rows (`sync`); this only bounds what an odd stream could add.
+const HELD_MOST: usize = 4000;
 
 pub fn supported() -> bool {
-    false
+    true
 }
 
-/// The accounts in a stored session. None can be stored yet, so any session is refused.
-pub fn accounts(_session: &str) -> Result<Vec<Signed>, String> {
-    Err(NOT_BUILT.into())
+/// The accounts in a stored session: `{"accounts":[{id, name, email, cookies, user_agent,
+/// locale}]}` (`session::Saved`, as `signin.rs` writes it).
+pub fn accounts(session: &str) -> Result<Vec<Signed>, String> {
+    let saved = session::parse(session)?;
+    Ok(saved
+        .accounts
+        .into_iter()
+        .map(|account| Signed {
+            name: if account.name.trim().is_empty() { NAME.to_owned() } else { account.name.clone() },
+            account: account.id,
+            session: session.to_owned(),
+        })
+        .collect())
 }
 
-/// Nothing is kept for an account that cannot have signed in.
-pub fn without(_session: &str, _account: &str) -> Option<String> {
-    None
+/// The session with one account taken out, or `None` when none is left.
+pub fn without(session: &str, account: &str) -> Option<String> {
+    let mut saved = session::parse(session).ok()?;
+    saved.accounts.retain(|kept| kept.id != account);
+    (!saved.accounts.is_empty()).then(|| session::to_text(&saved))
 }
 
-/// Refuses with plain words, so a stray session or request never runs a stub.
-pub fn start(_ctx: Context, _session: &str, _inbox: Receiver<Command>) -> Result<(), String> {
-    Err(NOT_BUILT.into())
+/// Starts the socket thread (bootstrap, listing, the live channel) and the command thread.
+pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<(), String> {
+    let saved = session::parse(session)?;
+    let account = saved
+        .accounts
+        .into_iter()
+        .find(|account| account.id == ctx.account.account)
+        .ok_or_else(|| "the Google Chat session does not hold this account".to_owned())?;
+    let live = Arc::new(Live {
+        api: Api::new(&account, &http::address()),
+        name: if account.name.trim().is_empty() { NAME.to_owned() } else { account.name.clone() },
+        ctx,
+        watches: WatchIds::default(),
+        held: Mutex::default(),
+    });
+    let socket = live.clone();
+    std::thread::Builder::new()
+        .name("googlechat-link".into())
+        .spawn(move || keep_connected(&socket.ctx, || socket.connect()))
+        .map_err(|err| err.to_string())?;
+    std::thread::Builder::new()
+        .name("googlechat-commands".into())
+        .spawn(move || {
+            serve_commands(&live.ctx, inbox, PACE, |id| live.report(live.newest_page(id)), |command| live.serve(command));
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// One account's adapter, shared by its two threads.
+struct Live {
+    ctx: Context,
+    /// One `Api` for both threads: the XSRF token, the call counter `c` and the cookies are its.
+    api: Api,
+    name: String,
+    watches: WatchIds,
+    held: Mutex<Held>,
+}
+
+/// What later calls need from the listing and the stream. Bounded by [`HELD_MOST`].
+#[derive(Default)]
+struct Held {
+    cursors: HashMap<String, Cursor>,
+    /// The newest user revision seen, µs: `list_topics` field 9.
+    user_revision: Option<i64>,
+    /// Per conversation, the newest message seen and its time in µs, so a read mark sends the
+    /// message's exact time (the store keeps only milliseconds).
+    newest: HashMap<String, (String, i64)>,
+    /// Conversations a message arrived for that the tree did not have, already asked about once.
+    unknown: HashSet<String>,
+}
+
+impl Live {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes rotated cookies back to the keychain, once per change.
+    fn save_cookies(&self) {
+        if let Some(account) = self.api.changed() {
+            self.ctx.save_session(|stored| session::replace(stored, &account));
+        }
+    }
+
+    fn take_listing(&self, listed: sync::Listed) {
+        let mut held = self.held();
+        if listed.cursors.len() <= HELD_MOST {
+            held.cursors = listed.cursors.into_iter().collect();
+        }
+        held.user_revision = held.user_revision.max(listed.user_revision);
+    }
+
+    // The socket thread.
+
+    /// One connection: bootstrap, the listing from the page, the live channel, then events until
+    /// the session cannot go on.
+    fn connect(&self) -> Failure {
+        let ctx = &self.ctx;
+        let boot = match self.api.bootstrap() {
+            Ok(boot) => boot,
+            Err(err) => return self.failure(err),
+        };
+        self.save_cookies();
+        tracing::debug!("googlechat: the page is build {}", boot.build);
+        let _ = ctx.describe(&self.name, &ctx.account.account);
+        // Text only for now: files are a later stage.
+        ctx.capabilities(Capabilities { max_file_bytes: 0, ..Capabilities::default() });
+        match sync::listing(&self.api, ctx, boot.world.as_deref()) {
+            Ok(listed) => {
+                for id in listed.unread.iter().take(WARM_MOST) {
+                    let _ = ctx.commands.send(Command::Warm(id.clone()));
+                }
+                self.take_listing(listed);
+            }
+            Err(err) => return self.failure(err),
+        }
+        let Some(mut registration) = boot.registration else {
+            return Failure::Dropped("Google Chat's page had no live registration".to_owned());
+        };
+        let mut channel = match Channel::open(&self.api, &registration, &self.watches) {
+            Ok(channel) => channel,
+            Err(err) => return self.failure(err),
+        };
+        self.save_cookies();
+        if ctx.stopped() {
+            channel.terminate();
+            return Failure::Dropped("stopped".to_owned());
+        }
+        tracing::info!("googlechat: connected (heartbeat {})", if SEND_HEARTBEAT { "on" } else { "off" });
+        ctx.link(Link::Connected);
+        loop {
+            if ctx.stopped() {
+                channel.terminate();
+                return Failure::Dropped("stopped".to_owned());
+            }
+            let next = channel.next(ctx);
+            channel.sync_cookies(&self.api);
+            self.save_cookies();
+            match next {
+                Ok(Some(events)) => events.into_iter().for_each(|event| self.apply(event)),
+                Ok(None) => {}
+                Err(CallError::SignedOut(why)) => return Failure::SignedOut(why),
+                Err(CallError::NeedsAttention(why)) => return self.attention(&why),
+                Err(err) => {
+                    tracing::info!("googlechat: the live session ended: {}", super::net::redact(&format!("{err:?}")));
+                    channel = match self.restart(&mut registration) {
+                        Ok(channel) => channel,
+                        Err(failure) => return failure,
+                    };
+                }
+            }
+        }
+    }
+
+    /// The reconnect ladder after the live session is lost (design §5.4, `channel::reconnect`),
+    /// with [`RESTART_FIRST`] to [`RESTART_CEILING`] between attempts, then the gap repair.
+    fn restart(&self, registration: &mut Registration) -> Result<Channel, Failure> {
+        let ctx = &self.ctx;
+        let mut wait = RESTART_FIRST;
+        loop {
+            if ctx.stopped() {
+                return Err(Failure::Dropped("stopped".to_owned()));
+            }
+            let pause = match channel::reconnect(&self.api, registration, crate::hub::now(), &self.watches) {
+                Ok(channel) => {
+                    self.save_cookies();
+                    ctx.link(Link::Connected);
+                    self.repair();
+                    return Ok(channel);
+                }
+                Err(CallError::SignedOut(why)) => return Err(Failure::SignedOut(why)),
+                Err(CallError::NeedsAttention(why)) => return Err(self.attention(&why)),
+                Err(CallError::Limited { retry_after }) => retry_after.max(wait),
+                Err(err) => {
+                    tracing::info!("googlechat: reconnecting failed: {}", super::net::redact(&format!("{err:?}")));
+                    wait
+                }
+            };
+            self.save_cookies();
+            ctx.link(Link::Offline);
+            if ctx.pause(jittered(pause)) {
+                return Err(Failure::Dropped("stopped".to_owned()));
+            }
+            wait = (wait * 2).min(RESTART_CEILING);
+        }
+    }
+
+    /// After a new session: the listing again, and the newest page of the conversation on screen
+    /// (design §5.6). Not the browser's catch-up calls, which are not built.
+    fn repair(&self) {
+        let open = self
+            .ctx
+            .watching()
+            .conversation
+            .as_ref()
+            .filter(|key| key.network == self.ctx.account.network && key.account == self.ctx.account.account)
+            .map(|key| key.id.clone());
+        match sync::repair(&self.api, &self.ctx, open.as_deref()) {
+            Ok(listed) => self.take_listing(listed),
+            Err(err) => tracing::info!("googlechat: the listing after a new session failed: {}", super::net::redact(&format!("{err:?}"))),
+        }
+        self.save_cookies();
+    }
+
+    /// Google wants the user in a browser first. Said on the account, and nothing more is tried
+    /// until tinyclient restarts or the account is signed in again (no retry, rule 9).
+    fn attention(&self, why: &str) -> Failure {
+        self.ctx.attention(why);
+        self.ctx.link(Link::Offline);
+        while !self.ctx.pause(Duration::from_secs(24 * 3600)) {}
+        Failure::Dropped("stopped".to_owned())
+    }
+
+    fn failure(&self, err: CallError) -> Failure {
+        self.save_cookies();
+        match err {
+            CallError::SignedOut(why) => Failure::SignedOut(why),
+            CallError::NeedsAttention(why) => self.attention(&why),
+            CallError::Limited { retry_after } => {
+                if self.ctx.pause(retry_after) {
+                    return Failure::Dropped("stopped".to_owned());
+                }
+                Failure::Dropped("Google Chat asked us to slow down".to_owned())
+            }
+            CallError::Dropped(why) | CallError::Refused(_, why) | CallError::Restart(why) => Failure::Dropped(why),
+        }
+    }
+
+    /// One event from the live channel.
+    fn apply(&self, event: Event) {
+        let ctx = &self.ctx;
+        if let Some(revision) = event.user_revision {
+            let mut held = self.held();
+            held.user_revision = held.user_revision.max(Some(revision.at));
+        }
+        let stored = match &event.kind {
+            EventKind::Posted(message) => {
+                // Our own send comes back on the stream; the `create_topic` reply gave its row.
+                if send::is_echo(&message.id.id) || message.client_id.as_deref().is_some_and(send::is_echo) {
+                    return;
+                }
+                self.incoming(message)
+            }
+            EventKind::Edited(message) => self.incoming(message),
+            EventKind::Deleted(reference) => {
+                if !ids::bare(&reference.id) || !ids::bare(&reference.thread.id) {
+                    return;
+                }
+                ctx.deleted(&ids::conversation_id(&reference.thread.conversation), &ids::message_id(reference))
+            }
+            EventKind::Viewed { conversation, at } => match conversation.as_ref().or(event.conversation.as_ref()) {
+                Some(conversation) => self.read_elsewhere(conversation, at.unwrap_or_else(|| crate::hub::now() * 1_000_000)),
+                None => Ok(()),
+            },
+            EventKind::ReadUpdated { conversation, last_message, last_read, .. } => {
+                match (conversation.as_ref().or(event.conversation.as_ref()), last_read) {
+                    // Read up to the newest message: the count clears. Anything less says only that
+                    // something is unread, which the store already counts.
+                    (Some(conversation), Some(read)) if last_message.is_none_or(|newest| *read >= newest) => {
+                        self.read_elsewhere(conversation, *read)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            EventKind::Other => Ok(()),
+        };
+        if let Err(err) = stored {
+            tracing::warn!("chatd: Google Chat: an event was not stored: {err}");
+        }
+    }
+
+    /// A posted or edited message from the stream.
+    fn incoming(&self, wire: &schema::Message) -> rusqlite::Result<()> {
+        let conversation = &wire.id.thread.conversation;
+        if !ids::bare(conversation.id()) {
+            return Ok(());
+        }
+        let id = ids::conversation_id(conversation);
+        let Some(message) = convert::from_schema(&self.ctx.account, wire) else { return Ok(()) };
+        if self.ctx.known(&id)?.is_none() && !self.ask_listing_for(&id) {
+            return Ok(());
+        }
+        self.note_newest(&id, &message, wire.created);
+        self.ctx.message(&id, &message)
+    }
+
+    /// A message came for a conversation the tree does not hold (one started elsewhere): one
+    /// listing refresh, once per conversation. True when the conversation is now known.
+    fn ask_listing_for(&self, id: &str) -> bool {
+        {
+            let mut held = self.held();
+            if held.unknown.len() >= HELD_MOST || !held.unknown.insert(id.to_owned()) {
+                return false;
+            }
+        }
+        match sync::listing(&self.api, &self.ctx, None) {
+            Ok(listed) => self.take_listing(listed),
+            Err(err) => tracing::info!("googlechat: the listing for a new conversation failed: {}", super::net::redact(&format!("{err:?}"))),
+        }
+        self.save_cookies();
+        self.ctx.known(id).ok().flatten().is_some()
+    }
+
+    /// Read on another device (or here) up to `at`: the count clears.
+    fn read_elsewhere(&self, conversation: &ConversationRef, at: i64) -> rusqlite::Result<()> {
+        let id = ids::conversation_id(conversation);
+        if self.ctx.known(&id)?.is_none() {
+            return Ok(());
+        }
+        let newest = self.ctx.newest(&id)?;
+        self.ctx.counts(&id, 0, 0, newest.as_deref(), at.max(0) / 1_000_000)
+    }
+
+    fn note_newest(&self, conversation_id: &str, message: &Message, created: Option<i64>) {
+        let Some(created) = created else { return };
+        let mut held = self.held();
+        if held.newest.len() >= HELD_MOST && !held.newest.contains_key(conversation_id) {
+            return;
+        }
+        let entry = held.newest.entry(conversation_id.to_owned()).or_insert_with(|| (message.id.clone(), created));
+        if created >= entry.1 {
+            *entry = (message.id.clone(), created);
+        }
+    }
+
+    // The command thread.
+
+    fn serve(&self, command: Command) {
+        match command {
+            Command::Backfill(id) | Command::Warm(id) => self.report(self.newest_page(&id)),
+            Command::History { conversation_id, before } => self.report(self.older_page(&conversation_id, &before)),
+            Command::Previews(ids) => self.previews(&ids),
+            // The tree came with the page at connect, and a lost session lists again.
+            Command::OpenSpace(_) | Command::OpenHome => {}
+            Command::Send { conversation_id, client_id, text, reply_to: _ } => {
+                let sent = send::create_topic(&self.api, &self.ctx.account, &conversation_id, &text);
+                self.save_cookies();
+                let sent = match sent {
+                    Ok(message) => {
+                        let mut held = self.held();
+                        let created = message.sent * 1_000_000 + i64::from(message.sent_subsec_millis) * 1_000;
+                        if held.newest.len() < HELD_MOST || held.newest.contains_key(&conversation_id) {
+                            held.newest.insert(conversation_id.clone(), (message.id.clone(), created));
+                        }
+                        Ok(message)
+                    }
+                    Err(err) => Err(words(&err)),
+                };
+                self.ctx.sent(&conversation_id, &client_id, sent);
+            }
+            Command::MarkRead { conversation_id, message_id } => self.report(self.mark_read(&conversation_id, &message_id)),
+            Command::AckBulk { reads } => {
+                for (conversation_id, message_id) in reads {
+                    self.report(self.mark_read(&conversation_id, &message_id));
+                }
+            }
+            Command::Profile { reply, .. } | Command::ProfileIn { reply, .. } => drop(reply.send(Ok(About::default()))),
+            Command::Members { reply, .. } => drop(reply.send(Ok(Members { pending: false, sections: Vec::new(), members: Vec::new() }))),
+            // Nothing to end on the network: the session is forgotten.
+            Command::SignOut(reply) => drop(reply.send(Ok(()))),
+            // Typing and presence are a later stage.
+            Command::Watch(_) | Command::Typing(_) => {}
+            other => other.unsupported(&self.ctx),
+        }
+    }
+
+    /// A command's failure is logged; a lost sign-in shows on the socket thread's next call.
+    fn report(&self, result: Result<(), CallError>) {
+        self.save_cookies();
+        if let Err(err) = result {
+            tracing::info!("googlechat: {}", super::net::redact(&format!("{err:?}")));
+        }
+    }
+
+    /// The newest page of one conversation (`list_topics`, the opening call).
+    fn newest_page(&self, conversation_id: &str) -> Result<(), CallError> {
+        let conversation = conversation(conversation_id)?;
+        let (cursor, user_revision) = {
+            let held = self.held();
+            (held.cursors.get(conversation_id).copied().unwrap_or_default(), held.user_revision)
+        };
+        let query = schema::TopicsQuery {
+            conversation: &conversation,
+            anchor: cursor.last_read,
+            user_revision,
+            conversation_revision: cursor.revision,
+            before: None,
+        };
+        self.page(conversation_id, &conversation, &query)
+    }
+
+    /// The page before `before`, a stored message: the scroll-up call (live findings 3, C5).
+    fn older_page(&self, conversation_id: &str, before: &str) -> Result<(), CallError> {
+        let conversation = conversation(conversation_id)?;
+        let stored = self.ctx.stored_message(conversation_id, before).map_err(stores)?;
+        let Some(stored) = stored else { return Ok(()) };
+        let (cursor, user_revision) = {
+            let held = self.held();
+            (held.cursors.get(conversation_id).copied().unwrap_or_default(), held.user_revision)
+        };
+        let query = schema::TopicsQuery {
+            conversation: &conversation,
+            anchor: None,
+            user_revision,
+            conversation_revision: cursor.revision,
+            before: Some(stored.sent * 1_000_000 + i64::from(stored.sent_subsec_millis) * 1_000),
+        };
+        self.page(conversation_id, &conversation, &query)
+    }
+
+    fn page(&self, conversation_id: &str, conversation: &ConversationRef, query: &schema::TopicsQuery) -> Result<(), CallError> {
+        let body = schema::list_topics(&self.api.locale(), query);
+        let text = self.api.rpc(schema::LIST_TOPICS, Some(conversation.id()), body)?;
+        let reply = arrays::reply(&text).map_err(|fault| CallError::from(schema::Bad::Fault(fault)))?;
+        if let Some(tag) = arrays::tag(&reply).filter(|tag| *tag != schema::TAG_TOPICS) {
+            return Err(CallError::from(schema::Bad::Tag(tag.to_owned())));
+        }
+        // Each thread's messages, head first; system notices and deleted messages are left out.
+        let mut rows = Vec::new();
+        let mut newest: Option<(String, i64)> = None;
+        for thread in ArrayView(&reply).msgs(1) {
+            for message in thread.msgs(7) {
+                let Some(parts) = convert::read(&message) else { continue };
+                let Some(row) = convert::to_message(&self.ctx.account, &parts) else { continue };
+                if newest.as_ref().is_none_or(|(_, at)| parts.created >= *at) {
+                    newest = Some((row.id.clone(), parts.created));
+                }
+                rows.push(row);
+            }
+        }
+        drop(reply);
+        if let Some((id, at)) = newest {
+            let mut held = self.held();
+            let fits = held.newest.len() < HELD_MOST || held.newest.contains_key(conversation_id);
+            if fits && held.newest.get(conversation_id).is_none_or(|(_, have)| at >= *have) {
+                held.newest.insert(conversation_id.to_owned(), (id, at));
+            }
+        }
+        self.ctx.history(conversation_id, &rows).map_err(stores)
+    }
+
+    /// The newest page of a few rows on screen that have no message stored, one a second.
+    fn previews(&self, conversation_ids: &[String]) {
+        let wanted: Vec<&String> = conversation_ids
+            .iter()
+            .filter(|id| ids::conversation_ref(id).is_some())
+            .filter(|id| self.ctx.newest(id).ok().flatten().is_none())
+            .take(PREVIEWS_MOST)
+            .collect();
+        for (n, id) in wanted.into_iter().enumerate() {
+            if n > 0 && self.ctx.pause(PREVIEW_GAP) {
+                return;
+            }
+            self.report(self.newest_page(id));
+        }
+    }
+
+    /// `mark_group_readstate` with the time of the message read up to: its exact µs when this
+    /// run saw it, else the stored time to the end of its millisecond, so the message itself is
+    /// never left unread.
+    fn mark_read(&self, conversation_id: &str, message_id: &str) -> Result<(), CallError> {
+        let message_id = match message_id {
+            "" => match self.ctx.newest(conversation_id).map_err(stores)? {
+                Some(id) => id,
+                None => return Ok(()),
+            },
+            id => id.to_owned(),
+        };
+        let exact = self.held().newest.get(conversation_id).filter(|(id, _)| *id == message_id).map(|(_, at)| *at);
+        let micros = match exact {
+            Some(at) => at,
+            None => match self.ctx.stored_message(conversation_id, &message_id).map_err(stores)? {
+                Some(stored) => stored.sent * 1_000_000 + i64::from(stored.sent_subsec_millis) * 1_000 + 999,
+                None => return Ok(()),
+            },
+        };
+        send::mark_read(&self.api, conversation_id, micros)
+    }
+}
+
+fn conversation(conversation_id: &str) -> Result<ConversationRef, CallError> {
+    ids::conversation_ref(conversation_id).ok_or_else(|| CallError::Refused(0, "That is not a Google Chat conversation.".to_owned()))
+}
+
+fn stores(err: rusqlite::Error) -> CallError {
+    CallError::Dropped(format!("the store failed: {err}"))
+}
+
+/// What the user reads when a send fails.
+fn words(err: &CallError) -> String {
+    match err {
+        CallError::SignedOut(_) => "Google Chat signed this account out. Sign in again.".to_owned(),
+        CallError::NeedsAttention(why) => why.clone(),
+        CallError::Limited { .. } => "Google Chat is limiting how fast messages go. Try again in a minute.".to_owned(),
+        CallError::Dropped(_) | CallError::Restart(_) => "Google Chat could not be reached. Try again.".to_owned(),
+        CallError::Refused(_, _) => "Google Chat did not accept the message.".to_owned(),
+    }
+}
+
+/// `pause` and up to a quarter more, at random.
+fn jittered(pause: Duration) -> Duration {
+    let mut bytes = [0u8; 2];
+    let _ = getrandom::fill(&mut bytes);
+    pause + pause.mul_f64(f64::from(u16::from_le_bytes(bytes)) / f64::from(u16::MAX) / 4.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = r#"{"accounts":[{"id":"1000000001","name":"Ada Example","email":"ada@example.invalid","cookies":{"SID":"fake01"},"user_agent":"Mozilla/5.0","locale":"en"},{"id":"1000000002","name":"","email":"","cookies":{"SID":"fake02"},"user_agent":"Mozilla/5.0","locale":"en"}]}"#;
+
+    #[test]
+    fn a_session_lists_each_account_and_one_can_be_taken_out() {
+        let found = accounts(SESSION).unwrap();
+        let listed: Vec<(&str, &str)> = found.iter().map(|signed| (signed.account.as_str(), signed.name.as_str())).collect();
+        assert_eq!(listed, [("1000000001", "Ada Example"), ("1000000002", NAME)]);
+        let rest = without(SESSION, "1000000001").unwrap();
+        assert_eq!(accounts(&rest).unwrap().len(), 1);
+        assert_eq!(without(&rest, "1000000002"), None);
+        assert!(accounts("{}").is_err());
+    }
+
+    #[test]
+    fn the_restart_pause_grows_by_at_most_a_quarter() {
+        for _ in 0..100 {
+            let pause = jittered(RESTART_CEILING);
+            assert!(pause >= RESTART_CEILING && pause <= RESTART_CEILING + RESTART_CEILING / 4);
+        }
+        assert!(!SEND_HEARTBEAT);
+    }
 }

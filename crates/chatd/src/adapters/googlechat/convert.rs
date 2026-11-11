@@ -17,7 +17,6 @@
 
 use super::ids;
 use super::schema::{self, Source};
-use crate::adapters::Context;
 use protocol::{AccountKey, Key, MentionKind, Message, Reaction, ReplyTo, Span, Style};
 
 /// Most characters of a message's text kept. Google's own limit for a person is far lower; this
@@ -134,21 +133,12 @@ pub struct Quote {
 }
 
 /// Annotation kinds (spec §9.3 field 1).
-const LINK: i64 = 1;
-const MENTION: i64 = 6;
-const FORMAT: i64 = 8;
+const LINK: i64 = schema::ANNOTATION_LINK;
+const MENTION: i64 = schema::ANNOTATION_MENTION;
+const FORMAT: i64 = schema::ANNOTATION_FORMAT;
 /// Mention kinds (spec §9.3, mention info field 2).
 const MENTION_USER: i64 = 3;
 const MENTION_ALL: i64 = 4;
-
-/// The row a message shows, or `None` for one tinyclient does not show (a system notice, a
-/// deleted message, a message with no id).
-///
-/// F1 pinned this with `wire: &schema::Message`; that struct has no fields yet, so it reads the
-/// message through `Source` instead (an `ArrayView` or a `WireView` of the message itself).
-pub fn message<'a, S: Source<'a>>(ctx: &Context, _conversation_id: &str, wire: &S) -> Option<Message> {
-    to_message(&ctx.account, &read(wire)?)
-}
 
 /// Reads a message object (spec §8.5). `None` when it has no message id.
 pub fn read<'a, S: Source<'a>>(msg: &S) -> Option<Parts> {
@@ -377,6 +367,7 @@ pub fn byte_at_utf16(text: &str, unit: u64) -> usize {
     text.len()
 }
 
+#[allow(dead_code, reason = "annotations are sent from stage 2; tested now")]
 /// The UTF-16 code unit at byte `byte` of `text`, for annotations we send. A byte inside a
 /// character counts from that character's start; one past the end counts the whole text.
 pub fn utf16_at_byte(text: &str, byte: usize) -> u64 {

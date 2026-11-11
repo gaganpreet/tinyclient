@@ -39,13 +39,6 @@ pub fn conversation_ref(id: &str) -> Option<ConversationRef> {
     id.strip_prefix(DM).filter(|rest| bare(rest)).map(|bare_id| ConversationRef::Dm(bare_id.to_owned()))
 }
 
-/// The bare id the wire wants, for `x-goog-chat-space-id` and the conversation ref.
-pub fn bare_conversation(conversation: &ConversationRef) -> &str {
-    match conversation {
-        ConversationRef::Space(id) | ConversationRef::Dm(id) => id,
-    }
-}
-
 /// A head message is its own id; a reply is `<thread id>.<message id>`.
 pub fn message_id(message: &MessageRef) -> String {
     stored_message_id(&message.thread.id, &message.id)
@@ -63,6 +56,7 @@ pub fn stored_message_id(thread: &str, id: &str) -> String {
 }
 
 /// `None` for an id this adapter did not make.
+#[allow(dead_code, reason = "replies, edits and deletes from here are stage 2")]
 pub fn message_ref(conv: &str, id: &str) -> Option<MessageRef> {
     let conversation = conversation_ref(conv)?;
     let (thread, message) = match id.split_once('.') {
@@ -104,7 +98,7 @@ mod tests {
         assert_eq!(conversation_id(&dm), "d.AAAAfake01");
         assert_eq!(conversation_ref("s.AAAAfake02"), Some(space("AAAAfake02")));
         assert_eq!(conversation_ref("d.AAAAfake01"), Some(dm.clone()));
-        assert_eq!(bare_conversation(&dm), "AAAAfake01");
+        assert_eq!(dm.id(), "AAAAfake01");
     }
 
     #[test]

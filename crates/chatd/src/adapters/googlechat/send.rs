@@ -20,9 +20,6 @@ use protocol::{AccountKey, Message};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-/// The length of the id we choose for a new message (V16).
-pub const ID_LEN: usize = 11;
-
 /// Ids of our recent sends, newest last, so their echo on the channel is dropped. Bounded: a
 /// send's echo comes within seconds, and older ids only cost a comparison.
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());

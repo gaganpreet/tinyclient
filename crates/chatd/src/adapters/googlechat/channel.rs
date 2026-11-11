@@ -30,7 +30,6 @@ use super::http::{Api, CallError};
 use super::schema::{ConversationRef, Event, WireView};
 use super::arrays;
 use crate::adapters::Context;
-use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -71,6 +70,7 @@ const CVER: &str = "22";
 /// `X-Goog-AuthUser`. [U] redacted in the capture, expected `0` (design §8 L1).
 const AUTH_USER: &str = "0";
 const EVENTS_TOPIC: &str = "user-targeted-changes";
+#[allow(dead_code, reason = "typing is stage 2")]
 const TYPING_TOPIC: &str = "group-state-changes";
 
 /// The read tick and the silence limit. Tests shorten both.
@@ -130,6 +130,7 @@ pub struct Channel {
     /// Where watch ids come from: shared by every session of this adapter run.
     watches: WatchIds,
     /// The typing watch: its id and the conversation it is for.
+    #[allow(dead_code, reason = "typing is stage 2")]
     typing: Option<(u32, String)>,
     /// The 8-character token of the session's `[[null,null,[S8]]]` frame, for `refreshCreds`.
     token: Option<String>,
@@ -292,6 +293,7 @@ impl Channel {
     }
 
     /// Watches typing in this conversation, in place of any conversation watched before. Stage 2.
+    #[allow(dead_code, reason = "typing is stage 2")]
     pub fn watch_typing(&mut self, api: &Api, conversation: &ConversationRef) -> Result<(), CallError> {
         self.headers = api.browser_headers();
         let result = self.watch_typing_in(conversation);
@@ -300,6 +302,7 @@ impl Channel {
     }
 
     /// Stops watching typing. Stage 2.
+    #[allow(dead_code, reason = "typing is stage 2")]
     pub fn unwatch_typing(&mut self, api: &Api) -> Result<(), CallError> {
         self.headers = api.browser_headers();
         let result = self.unwatch_typing_in();
@@ -318,6 +321,7 @@ impl Channel {
         self.headers = api.browser_headers();
     }
 
+    #[allow(dead_code, reason = "typing is stage 2")]
     fn watch_typing_in(&mut self, conversation: &ConversationRef) -> Result<(), CallError> {
         let id = match conversation {
             ConversationRef::Space(id) | ConversationRef::Dm(id) => id.clone(),
@@ -336,6 +340,7 @@ impl Channel {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "typing is stage 2")]
     fn unwatch_typing_in(&mut self) -> Result<(), CallError> {
         let Some((old, _)) = self.typing.take() else { return Ok(()) };
         self.forward(&[remove_watch(old)])
@@ -412,9 +417,7 @@ impl Channel {
         );
         let body = choose_server_body(&self.handle);
         let reply = self.post(&url, "application/json+protobuf", &[], body, "chooseServer")?;
-        let value = arrays::parse(&reply, arrays::CHUNK)
-            .ok_or_else(|| CallError::Restart("Google Chat's live channel answered with something unreadable.".into()))?;
-        let gsessionid = value.get(0).and_then(Value::as_str).unwrap_or_default();
+        let gsessionid = super::schema::chosen_server(&reply).unwrap_or_default();
         if gsessionid.is_empty() || gsessionid.len() > 512 {
             return Err(CallError::Restart("Google Chat's live channel gave no session.".into()));
         }
@@ -487,6 +490,7 @@ impl Channel {
         Ok(Poll { body: response.into_body().into_reader(), frames: Frames::default(), got_bytes: false })
     }
 
+    #[allow(dead_code, reason = "typing is stage 2")]
     /// One forward POST with these maps (design §5.3 item 5). The reply is not needed.
     fn forward(&mut self, maps: &[String]) -> Result<(), CallError> {
         self.rid += 1;
@@ -635,7 +639,7 @@ fn read_data(data: &Value, taken: &mut Taken) {
                         let Some(text) = item.get(0).and_then(|head| head.get(1)).and_then(Value::as_str) else {
                             continue;
                         };
-                        if let Some(bytes) = unbase64(text) {
+                        if let Some(bytes) = super::wire::from_base64(text) {
                             taken.envelopes.push(bytes);
                         }
                     }
@@ -655,10 +659,6 @@ fn array_id(value: &Value) -> Option<i64> {
     }
 }
 
-fn unbase64(text: &str) -> Option<Vec<u8>> {
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-    [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD].iter().find_map(|engine| engine.decode(text).ok())
-}
 
 /// The request host path's region: the registration's `prod-dynamite-<region>` segment (V5).
 fn region(path: &str) -> String {
@@ -697,11 +697,13 @@ fn events_watch(id: u32, now_us: i64, handle: &str) -> String {
 
 /// Typing in one conversation (live findings 3, F2): mode `[1]`, field 1 and 8 empty, 9 = 1, and
 /// no tail.
+#[allow(dead_code, reason = "typing is stage 2")]
 fn typing_watch(id: u32, conversation: &str) -> String {
     let path = json!([["state"], ["group"], [conversation], ["typing"]]);
     json!([[[id, [null, null, null, [9, 5], null, [[TYPING_TOPIC], [1], [path]], null, null, 1]]]]).to_string()
 }
 
+#[allow(dead_code, reason = "typing is stage 2")]
 fn remove_watch(id: u32) -> String {
     json!([[[id, null, []]]]).to_string()
 }
@@ -1008,6 +1010,7 @@ impl Transport for TickingTcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;

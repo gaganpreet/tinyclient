@@ -256,7 +256,9 @@ pub struct ReadState {
 }
 
 /// Membership states at read state field 16 (spec §6.2).
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub const MEMBERSHIP_INVITED: i64 = 1;
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub const MEMBERSHIP_JOINED: i64 = 2;
 
 impl ReadState {
@@ -275,6 +277,7 @@ impl ReadState {
 
     /// Whether the conversation goes in the tree: not hidden, not blocked, and joined (an absent
     /// state is taken as joined, since the listing holds the user's own conversations).
+    #[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
     pub fn shown(&self) -> bool {
         self.hidden_at.is_none() && !self.blocked && self.membership.is_none_or(|m| m == MEMBERSHIP_JOINED)
     }
@@ -284,6 +287,7 @@ impl ReadState {
 /// 1-4, 6, 7, 9-11, 14, 19, 23, 24, 26, 27, 30, 32, 37, 38 and 41, but not 5 or 20, so the
 /// names are also read from field 37 (spec: name details 1 name, 2 DM members, 3 naming users).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct ListingEntry {
     /// 1.
     pub conversation: ConversationRef,
@@ -305,6 +309,7 @@ pub struct ListingEntry {
     pub avatar_url: Option<String>,
 }
 
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 impl ListingEntry {
     pub fn read<'a, S: Source<'a>>(s: &S) -> Option<ListingEntry> {
         let details = s.msg(37);
@@ -332,6 +337,7 @@ impl ListingEntry {
 /// One section response of a listing (tag `dfe.w.ws`). Sections carry no items of their own
 /// (LF V12); they echo their filter at field 4 and may carry a page token at field 6.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct Section {
     /// 4: the filter, kept as JSON so a refresh can send the browser's own filter back.
     pub filter: Option<Value>,
@@ -343,6 +349,7 @@ pub struct Section {
 
 /// A `paginated_world` reply (tag `dfe.w.pw`), or the bootstrap's copy of one (LF V1, V12).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct World {
     /// 1.
     pub sections: Vec<Section>,
@@ -352,8 +359,10 @@ pub struct World {
     pub entries: Vec<ListingEntry>,
 }
 
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub const TAG_WORLD: &str = "dfe.w.pw";
 
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 impl World {
     /// An `/api` reply.
     pub fn decode(text: &str) -> Result<World, Bad> {
@@ -498,6 +507,7 @@ impl Message {
 
 /// A topic: a top-level message and its replies (spec §9.2 thread; LF V13a, V16).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct Thread {
     /// 1. When absent, the first message's thread.
     pub thread: ThreadRef,
@@ -511,6 +521,7 @@ pub struct Thread {
     pub created: Option<i64>,
 }
 
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 impl Thread {
     pub fn read<'a>(s: &impl Source<'a>) -> Option<Thread> {
         let messages: Vec<Message> = s.msgs(7).iter().filter_map(Message::read).collect();
@@ -568,11 +579,13 @@ fn decode<T>(text: &str, expected: &'static str, read: impl FnOnce(ArrayView<'_>
 }
 
 pub const TAG_TOPICS: &str = "dfe.t.lt";
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub const TAG_CREATED: &str = "dfe.t.ct";
 pub const TAG_READ_MARKED: &str = "dfe.rs.mgrs";
 
 /// A `list_topics` reply (tag `dfe.t.lt`, LF V13a).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct Topics {
     /// 1: oldest first, as the server sends them (LF V13a).
     pub threads: Vec<Thread>,
@@ -584,6 +597,7 @@ pub struct Topics {
     pub contains_newest: bool,
 }
 
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 impl Topics {
     pub fn decode(text: &str) -> Result<Topics, Bad> {
         decode(text, TAG_TOPICS, |v| {
@@ -600,6 +614,7 @@ impl Topics {
 /// A `create_topic` reply (tag `dfe.t.ct`, LF V16): the new thread, whose id is the message id,
 /// and the conversation's write revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub struct Created {
     /// 1.
     pub thread: Thread,
@@ -607,6 +622,7 @@ pub struct Created {
     pub revision: Option<Revision>,
 }
 
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 impl Created {
     pub fn decode(text: &str) -> Result<Created, Bad> {
         decode(text, TAG_CREATED, |v| {
@@ -991,6 +1007,7 @@ impl EventKind {
 
 /// The events in one channel event's base64 text (LF V8): the envelope's bytes, split. Text that
 /// is not a readable envelope gives no events.
+#[allow(dead_code, reason = "sync.rs reads the listing and the glue reads pages through views, which keep quotes and reactions; these typed readers wait for catch-up (V11)")]
 pub fn events(base64: &str) -> Vec<Event> {
     match wire::from_base64(base64) {
         Some(bytes) => Event::split(&WireView(&bytes)),

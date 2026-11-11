@@ -21,10 +21,12 @@ const FIXED32: u8 = 5;
 /// The largest field number protobuf allows (2^29 - 1).
 const MAX_FIELD: u64 = (1 << 29) - 1;
 
-/// Builds one message, field by field.
+/// Builds one message, field by field. Requests are JSON, so only tests write protobuf.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Writer(Vec<u8>);
 
+#[cfg(test)]
 impl Writer {
     pub fn new() -> Writer {
         Writer(Vec::new())

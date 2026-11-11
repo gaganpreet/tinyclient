@@ -162,16 +162,11 @@ impl Flow {
 
     fn run(&self, adopt: Adopt) {
         if self.cancelled.load(Ordering::Acquire) { return; }
-        let outcome = if !super::supported() {
-            // Until the adapter is joined, a stray request never opens a browser.
-            Err(super::NOT_BUILT.into())
-        } else {
-            self.helper().and_then(|printed| {
-                if self.cancelled.load(Ordering::Acquire) { return Err("cancelled".into()); }
-                let base = crate::adapters::net::address("TINYCLIENT_GOOGLECHAT_API", CHAT);
-                signed_in(&printed, |account| Api::new(account, &base).bootstrap().map(|boot| boot.account_id))
-            })
-        };
+        let outcome = self.helper().and_then(|printed| {
+            if self.cancelled.load(Ordering::Acquire) { return Err("cancelled".into()); }
+            let base = crate::adapters::net::address("TINYCLIENT_GOOGLECHAT_API", CHAT);
+            signed_in(&printed, |account| Api::new(account, &base).bootstrap().map(|boot| boot.account_id))
+        });
         self.finish(outcome, adopt);
     }
 
@@ -248,20 +243,10 @@ fn refused(error: CallError) -> String {
 }
 
 /// The stored session for one account: `{"accounts":[{id, name, email, cookies, user_agent,
-/// locale}]}`, the shape `session::parse` reads. Name and email stay empty until Chat names
-/// them (design v2 §8 L7).
+/// locale}]}`, written by `session` so it is the shape `session::parse` reads. Name and email
+/// stay empty until Chat names them (design v2 §8 L7).
 fn session(account: &Account) -> String {
-    serde_json::json!({
-        "accounts": [{
-            "id": account.id,
-            "name": account.name,
-            "email": account.email,
-            "cookies": account.cookies,
-            "user_agent": account.user_agent,
-            "locale": account.locale,
-        }]
-    })
-    .to_string()
+    super::session::to_text(&super::session::Saved { accounts: vec![account.clone()] })
 }
 
 #[cfg(test)]

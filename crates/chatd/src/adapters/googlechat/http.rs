@@ -283,6 +283,7 @@ impl Api {
     }
 
     /// The XSRF token of the last bootstrap, empty before the first.
+    #[cfg(test)]
     pub fn xsrf(&self) -> String {
         self.xsrf.lock().unwrap().clone()
     }

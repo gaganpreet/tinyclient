@@ -44,6 +44,7 @@ const LIMITED: Duration = Duration::from_secs(30);
 pub struct Listed {
     /// 1:1 DM partners the listing gave no name for, so the glue can ask `people` and then
     /// [`name_direct`].
+    #[allow(dead_code, reason = "naming people waits on a live check (V23)")]
     pub partners: Vec<Partner>,
     /// Per stored conversation id, what `list_topics` sends back (live findings 3, C1-C2).
     pub cursors: Vec<(String, Cursor)>,
@@ -106,6 +107,7 @@ fn queue_open(ctx: &Context, open: Option<&str>) {
     }
 }
 
+#[allow(dead_code, reason = "naming people waits on a live check (V23)")]
 /// Names a DM after its partner once `people` knows them. Only a direct conversation already in
 /// the store is renamed, and only when its name changes.
 pub fn name_direct(ctx: &Context, conversation_id: &str, name: &str) -> rusqlite::Result<()> {
