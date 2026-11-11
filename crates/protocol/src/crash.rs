@@ -19,9 +19,13 @@ pub const CRASH_LOG_LIMIT: u64 = 256 * 1024;
 /// signed or credential URL parameters (`token=`, `hm=`, `tempauth=`, `sig=`,
 /// `X-Amz-Signature=`, ...) and of JSON fields such as `"token"` and `"skypetoken"`. For Signal:
 /// the account password in a socket address (`password=`) and as Basic credentials, the key in
-/// a device-link address (`pub_key=`), and the key to the account's state (`"vault"`).
+/// a device-link address (`pub_key=`), and the key to the account's state (`"vault"`). For
+/// Google Chat: the whole value of `Cookie` and `Set-Cookie`, the values of Google's session
+/// cookies (`SID=`, `SAPISID=`, `COMPASS=`, every `__Secure-` and `__Host-` name, ...), the
+/// `x-framework-xsrf-token` header, the page's `"SMqcke"`, `"WZsZ1e"` and `"FdrFJe"` values,
+/// `SAPISIDHASH` values, the channel's `csessionid=` and `f.sid=`, and `key=` on Google hosts.
 pub fn redact(text: &str) -> String {
-    let text = strip_userinfo(&strip_pem(text));
+    let text = strip_google_keys(&strip_userinfo(&strip_pem(text)));
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     while at < text.len() {
@@ -46,15 +50,31 @@ const REDACTED: &str = "[redacted]";
 /// Prefixes that are the start of a credential: the whole word goes.
 const PREFIXED: [&str; 11] = ["xoxc-", "xoxd-", "xoxs-", "xoxp-", "xoxb-", "xoxe-", "xoxe.", "xoxa-", "xoxr-", "xapp-", "mfa."];
 /// Headers whose value is a credential: the name stays, the value (scheme included) goes.
-const HEADERS: [&str; 5] = ["authorization:", "proxy-authorization:", "x-skypetoken:", "authentication:", "x-ms-skypetoken:"];
+const HEADERS: [&str; 6] = ["authorization:", "proxy-authorization:", "x-skypetoken:", "authentication:", "x-ms-skypetoken:", "x-framework-xsrf-token:"];
+/// Headers that carry many cookies at once: everything to the end of the line goes, since a
+/// cookie we do not name can still be a credential.
+const COOKIE_HEADERS: [&str; 2] = ["set-cookie:", "cookie:"];
+/// Google's session cookies, as `name=` (cookie names are case-sensitive): the name stays.
+const COOKIES: [&str; 11] = ["SID=", "HSID=", "SSID=", "OSID=", "APISID=", "SAPISID=", "COMPASS=", "NID=", "SIDCC=", "AEC=", "SOCS="];
+/// Cookie name prefixes the browser keeps for secure cookies. Every cookie so named is a
+/// credential or close enough to one (`__Secure-1PSID`, `__Secure-3PSIDTS`, `__Host-GAPS`).
+const COOKIE_PREFIXES: [&str; 2] = ["__Secure-", "__Host-"];
+/// Schemes of Google's hashed-cookie authorization, as they appear before the value.
+const COOKIE_HASHES: [&str; 3] = ["sapisidhash ", "sapisid1phash ", "sapisid3phash "];
 /// URL or form parameters whose value is a credential or a signature: the name stays.
-const PARAMS: [&str; 17] = [
+const PARAMS: [&str; 19] = [
     "token=", "access_token=", "refresh_token=", "id_token=", "skypetoken=", "hm=", "tempauth=", "sig=",
     "x-amz-signature=", "x-amz-credential=", "x-amz-security-token=", "signature=", "code=", "password=", "pub_key=",
-    "a=ice-pwd:", "a=fingerprint:",
+    "a=ice-pwd:", "a=fingerprint:", "csessionid=", "f.sid=",
 ];
-/// JSON fields whose string value is a credential.
-const FIELDS: [&str; 8] = ["token", "access_token", "refresh_token", "id_token", "skypetoken", "authorization", "password", "vault"];
+/// JSON fields whose string value is a credential. `SMqcke`, `WZsZ1e` and `FdrFJe` are values
+/// in the Google Chat page's JSON that the client sends back as session identifiers.
+const FIELDS: [&str; 14] = [
+    "token", "access_token", "refresh_token", "id_token", "skypetoken", "authorization", "password", "vault", "cookie",
+    "set-cookie", "x-framework-xsrf-token", "smqcke", "wzsz1e", "fdrfje",
+];
+/// Hosts whose `key=` URL parameter is an API key we were given, not an ordinary word.
+const GOOGLE_HOSTS: [&str; 2] = ["google.com", "googleapis.com"];
 
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
     text.len() >= prefix.len() && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
@@ -76,6 +96,26 @@ fn secret_at(text: &str) -> Option<(usize, usize)> {
     if let Some(prefix) = PREFIXED.iter().find(|prefix| text.starts_with(**prefix)) {
         let end = value_end(text, prefix.len());
         return (end > prefix.len()).then_some((0, end));
+    }
+    if let Some(header) = COOKIE_HEADERS.iter().find(|header| starts_with_ignore_case(text, header)) {
+        let keep = header.len() + text[header.len()..].len() - text[header.len()..].trim_start_matches([' ', '\t']).len();
+        let end = text[keep..].find(['\r', '\n', '"']).map_or(text.len(), |end| keep + end);
+        return (end > keep).then_some((keep, end));
+    }
+    if let Some(cookie) = COOKIES.iter().find(|cookie| text.starts_with(**cookie)) {
+        let end = value_end(text, cookie.len());
+        return (end > cookie.len()).then_some((cookie.len(), end));
+    }
+    if let Some(prefix) = COOKIE_PREFIXES.iter().find(|prefix| text.starts_with(**prefix)) {
+        let name = text[prefix.len()..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').map_or(text.len(), |end| prefix.len() + end);
+        if name > prefix.len() && text[name..].starts_with('=') {
+            let end = value_end(text, name + 1);
+            return (end > name + 1).then_some((name + 1, end));
+        }
+    }
+    if let Some(scheme) = COOKIE_HASHES.iter().find(|scheme| starts_with_ignore_case(text, scheme)) {
+        let end = value_end(text, scheme.len());
+        return (end > scheme.len()).then_some((scheme.len(), end));
     }
     if let Some(header) = HEADERS.iter().find(|header| starts_with_ignore_case(text, header)) {
         let keep = header.len() + text[header.len()..].len() - text[header.len()..].trim_start_matches([' ', '\t']).len();
@@ -183,6 +223,46 @@ fn strip_userinfo(text: &str) -> String {
         at = auth;
     }
     out.push_str(&text[at..]);
+    out
+}
+
+/// Takes the value of `key=` out of every address on a Google host. Elsewhere `key=` is too
+/// common a name to take on sight.
+fn strip_google_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(rel) = text[at..].find("://") {
+        let start = at + rel + 3;
+        let end = text[start..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')).map_or(text.len(), |end| start + end);
+        let address = &text[start..end];
+        let authority = &address[..address.find(['/', '?', '#']).unwrap_or(address.len())];
+        let host = authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
+        let google = GOOGLE_HOSTS.iter().any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')));
+        out.push_str(&text[at..start]);
+        if google {
+            out.push_str(&without_key(address));
+        } else {
+            out.push_str(address);
+        }
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn without_key(address: &str) -> String {
+    let mut out = String::with_capacity(address.len());
+    let mut rest = address;
+    while let Some(found) = [rest.find("?key="), rest.find("&key=")].into_iter().flatten().min() {
+        let from = found + "?key=".len();
+        let end = rest[from..].find(['&', '#']).map_or(rest.len(), |end| from + end);
+        out.push_str(&rest[..from]);
+        if end > from {
+            out.push_str(REDACTED);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -298,6 +378,85 @@ mod tests {
         ] {
             assert_eq!(redact(plain), plain);
         }
+    }
+
+    #[test]
+    fn a_cookie_or_set_cookie_header_loses_its_whole_value() {
+        assert_eq!(redact("Cookie: SID=abc; theme=dark\r\nHost: chat.google.com"), "Cookie: [redacted]\r\nHost: chat.google.com");
+        assert_eq!(
+            redact("set-cookie: __Secure-1PSIDTS=sidts-xyz; Path=/; Secure\nnext line"),
+            "set-cookie: [redacted]\nnext line"
+        );
+        assert_eq!(redact(r#"{"cookie": "SID=abc; HSID=def", "host": "chat.google.com"}"#), r#"{"cookie": "[redacted]", "host": "chat.google.com"}"#);
+    }
+
+    #[test]
+    fn every_google_session_cookie_loses_its_value_and_keeps_its_name() {
+        for name in ["SID", "HSID", "SSID", "OSID", "APISID", "SAPISID", "COMPASS", "NID", "SIDCC", "AEC", "SOCS"] {
+            assert_eq!(redact(&format!("sent {name}=g.a0_Xy-z9=; next=1")), format!("sent {name}=[redacted]; next=1"), "{name}");
+            assert_eq!(redact(&format!("a=1;{name}=v2 tail")), format!("a=1;{name}=[redacted] tail"), "{name}");
+        }
+        assert_eq!(redact("COMPASS=dynamite-ui=CgAQ_x; x"), "COMPASS=[redacted]; x");
+        // A name that only ends like one is not taken.
+        assert_eq!(redact("PSID=1 NIDX=2"), "PSID=1 NIDX=2");
+    }
+
+    #[test]
+    fn every_secure_or_host_cookie_loses_its_value() {
+        for name in ["__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PAPISID", "__Secure-ENID", "__Host-GAPS"] {
+            assert_eq!(redact(&format!("{name}=abc.def-1; Path=/")), format!("{name}=[redacted]; Path=/"), "{name}");
+        }
+        assert_eq!(redact("the __Secure- prefix"), "the __Secure- prefix");
+    }
+
+    #[test]
+    fn the_xsrf_token_header_loses_its_value() {
+        assert_eq!(redact("x-framework-xsrf-token: AKwhgQp_1:1700000000000 sent"), "x-framework-xsrf-token: [redacted] sent");
+        assert_eq!(redact(r#"{"X-Framework-Xsrf-Token":"AKwhg:17","ok":1}"#), r#"{"X-Framework-Xsrf-Token":"[redacted]","ok":1}"#);
+    }
+
+    #[test]
+    fn the_page_session_values_lose_their_value() {
+        for field in ["SMqcke", "WZsZ1e", "FdrFJe"] {
+            assert_eq!(
+                redact(&format!(r#"window.WIZ_global_data = {{"{field}":"AKwhg-123_x","qwAQke":"Dynamite"}};"#)),
+                format!(r#"window.WIZ_global_data = {{"{field}":"[redacted]","qwAQke":"Dynamite"}};"#),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_channel_session_ids_lose_their_value() {
+        assert_eq!(
+            redact("https://chat.google.com/webchannel/events?VER=8&SID=AbC12-x&RID=rpc&AID=5&TYPE=xmlhttp"),
+            "https://chat.google.com/webchannel/events?VER=8&SID=[redacted]&RID=rpc&AID=5&TYPE=xmlhttp"
+        );
+        assert_eq!(redact("register?csessionid=abc123&t=1"), "register?csessionid=[redacted]&t=1");
+        assert_eq!(redact("batchexecute?f.sid=-1234567890&bl=boq"), "batchexecute?f.sid=[redacted]&bl=boq");
+    }
+
+    #[test]
+    fn a_key_on_a_google_host_loses_its_value_and_one_elsewhere_stays() {
+        assert_eq!(
+            redact("POST https://chat.google.com/api/list_topics?alt=protojson&key=AIzaSyAbc_123 failed"),
+            "POST https://chat.google.com/api/list_topics?alt=protojson&key=[redacted] failed"
+        );
+        assert_eq!(redact("https://people-pa.googleapis.com/v2?key=AIza1#x"), "https://people-pa.googleapis.com/v2?key=[redacted]#x");
+        assert_eq!(redact("https://google.com/?key=k&q=1"), "https://google.com/?key=[redacted]&q=1");
+        // Not a Google host, or one only named like it: the key stays.
+        assert_eq!(redact("https://example.com/sort?key=name"), "https://example.com/sort?key=name");
+        assert_eq!(redact("https://notgoogle.com/?key=name"), "https://notgoogle.com/?key=name");
+    }
+
+    #[test]
+    fn a_sapisidhash_value_goes_and_its_scheme_stays() {
+        assert_eq!(redact("sent SAPISIDHASH 1700000000_0a1b2c3d next"), "sent SAPISIDHASH [redacted] next");
+        assert_eq!(
+            redact("SAPISIDHASH 17_aa SAPISID1PHASH 17_bb SAPISID3PHASH 17_cc"),
+            "SAPISIDHASH [redacted] SAPISID1PHASH [redacted] SAPISID3PHASH [redacted]"
+        );
+        assert_eq!(redact("authorization: SAPISIDHASH 17_aa sent"), "authorization: [redacted] sent");
     }
 
     #[test]
