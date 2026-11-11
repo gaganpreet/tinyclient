@@ -1,4 +1,4 @@
-//! What the user sends: a new message now; replies, edits, deletes, reactions, read marks and
+//! What the user sends: a new message and read marks now; replies, edits, deletes, reactions and
 //! typing later.
 
 use super::http::{Api, CallError};
@@ -8,5 +8,11 @@ use crate::adapters::Context;
 pub fn create_topic(
     _api: &Api, _ctx: &Context, _conversation_id: &str, _client_id: &str, _text: &str,
 ) -> Result<protocol::Message, CallError> {
+    todo!()
+}
+
+/// Marks the conversation read up to `micros`, the time of the newest message read
+/// (`mark_group_readstate`, live findings V13b).
+pub fn mark_read(_api: &Api, _ctx: &Context, _conversation_id: &str, _micros: i64) -> Result<(), CallError> {
     todo!()
 }

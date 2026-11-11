@@ -2,15 +2,62 @@
 //! each message is read once, whether it came as binary protobuf (a realtime event envelope) or
 //! as a positional JSON array (an `/api` reply).
 
+use serde_json::Value;
 use std::borrow::Cow;
 
-/// One encoded message, from either source. Field numbers are the specification's.
+/// One encoded message, from either source. Field numbers are the specification's. `int` reads a
+/// number or a decimal string, and `flag` a bool or 1/0, since the positional form writes them
+/// either way (live findings V4).
 pub trait Source<'a> {
     fn int(&self, f: u32) -> Option<i64>;
     fn str(&self, f: u32) -> Option<Cow<'a, str>>;
     fn msg(&self, f: u32) -> Option<Self> where Self: Sized;
     fn msgs(&self, f: u32) -> Vec<Self> where Self: Sized;
     fn flag(&self, f: u32) -> bool;
+}
+
+/// A message written as a positional JSON array (an `/api` reply), its type tag skipped.
+#[derive(Debug, Clone, Copy)]
+pub struct ArrayView<'a>(pub &'a Value);
+
+impl<'a> Source<'a> for ArrayView<'a> {
+    fn int(&self, _f: u32) -> Option<i64> {
+        todo!()
+    }
+    fn str(&self, _f: u32) -> Option<Cow<'a, str>> {
+        todo!()
+    }
+    fn msg(&self, _f: u32) -> Option<Self> {
+        todo!()
+    }
+    fn msgs(&self, _f: u32) -> Vec<Self> {
+        todo!()
+    }
+    fn flag(&self, _f: u32) -> bool {
+        todo!()
+    }
+}
+
+/// A message in binary protobuf (an event envelope from the live channel).
+#[derive(Debug, Clone, Copy)]
+pub struct WireView<'a>(pub &'a [u8]);
+
+impl<'a> Source<'a> for WireView<'a> {
+    fn int(&self, _f: u32) -> Option<i64> {
+        todo!()
+    }
+    fn str(&self, _f: u32) -> Option<Cow<'a, str>> {
+        todo!()
+    }
+    fn msg(&self, _f: u32) -> Option<Self> {
+        todo!()
+    }
+    fn msgs(&self, _f: u32) -> Vec<Self> {
+        todo!()
+    }
+    fn flag(&self, _f: u32) -> bool {
+        todo!()
+    }
 }
 
 /// A space or a direct message. Ids on the wire are bare, with no kind prefix.

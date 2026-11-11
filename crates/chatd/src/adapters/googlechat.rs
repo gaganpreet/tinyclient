@@ -10,6 +10,10 @@
 // The parts below are not called from here until they are joined, so the compiler would call
 // every one of them dead. Each `allow` goes when its module is used.
 #[allow(dead_code, reason = "not called until the adapter is joined")]
+mod arrays;
+#[allow(dead_code, reason = "not called until the adapter is joined")]
+mod boot;
+#[allow(dead_code, reason = "not called until the adapter is joined")]
 mod channel;
 #[allow(dead_code, reason = "not called until the adapter is joined")]
 mod convert;
@@ -19,8 +23,6 @@ mod http;
 mod ids;
 #[allow(dead_code, reason = "not called until attachments are built")]
 mod media;
-#[allow(dead_code, reason = "not called until the adapter is joined")]
-mod arrays;
 #[allow(dead_code, reason = "not called until the adapter is joined")]
 mod people;
 #[allow(dead_code, reason = "not called until the adapter is joined")]

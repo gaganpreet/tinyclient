@@ -152,6 +152,86 @@ pub fn field(v: &Value, f: u32) -> Option<&Value> {
     found.or_else(|| extension?.get(&f.to_string()).filter(|x| !x.is_null()))
 }
 
+/// An `/api` reply whose top-level tag was `er` (live findings V4: status 403 at field 5 and a
+/// code, 7, at field 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub status: Option<i64>,
+    pub code: Option<i64>,
+}
+
+/// Reads an `/api` reply: the `)]}'` prefix is required, the text is parsed within `REPLY`, and a
+/// top-level `er` message becomes a `Fault`. A reply that cannot be read is a `Fault` with
+/// neither field.
+pub fn reply(_text: &str) -> Result<Value, Fault> {
+    todo!()
+}
+
+/// The message's type tag (`dfe.*` or `er`), if it has one.
+pub fn tag(_v: &Value) -> Option<&str> {
+    todo!()
+}
+
+/// An int written as a JSON number or as a decimal string (64-bit values come as strings, V4).
+pub fn int(_v: &Value) -> Option<i64> {
+    todo!()
+}
+
+/// A bool written as `true`/`false` or as `1`/`0` (V4).
+pub fn flag(_v: &Value) -> Option<bool> {
+    todo!()
+}
+
+/// Builds one request body, field by field: element n-1 is field n, and fields not set are
+/// `null`. Requests carry no type tag (V4).
+#[derive(Debug, Default)]
+pub struct Body(Vec<Value>);
+
+impl Body {
+    pub fn new() -> Body {
+        todo!()
+    }
+
+    /// A small int, written as a JSON number.
+    pub fn int(&mut self, _field: u32, _value: i64) {
+        todo!()
+    }
+
+    /// A 64-bit value such as a time in µs or an id, written as a decimal string, as the web
+    /// client writes them.
+    pub fn long(&mut self, _field: u32, _value: i64) {
+        todo!()
+    }
+
+    pub fn bool(&mut self, _field: u32, _value: bool) {
+        todo!()
+    }
+
+    pub fn str(&mut self, _field: u32, _value: &str) {
+        todo!()
+    }
+
+    /// A nested message, built by `build`.
+    pub fn msg(&mut self, _field: u32, _build: impl FnOnce(&mut Body)) {
+        todo!()
+    }
+
+    /// A repeated field.
+    pub fn list(&mut self, _field: u32, _values: impl IntoIterator<Item = Value>) {
+        todo!()
+    }
+
+    /// A value written as it is, such as the capability array copied from the capture.
+    pub fn raw(&mut self, _field: u32, _value: Value) {
+        todo!()
+    }
+
+    /// The JSON text. Field 100 (the request header) is written the way the web client writes it.
+    pub fn finish(self) -> String {
+        todo!()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::wire;
@@ -197,6 +277,8 @@ mod tests {
     fn the_anti_json_prefix_and_trailing_text_are_skipped() {
         let v = read(")]}'\n[[\"dfe.hb.hbr\"]]").unwrap();
         assert_eq!(v, json!([["dfe.hb.hbr"]]));
+        // The channel's init reply carrying the session id, then a forward POST's reply, in the
+        // framing and shapes of live findings V6 and V8 (the session id is invented).
         let v = read("51\n[[0,[\"c\",\"abcdefgh\",\"\",8,15,30000]]]\n8\n[1,52,7]").unwrap();
         assert_eq!(v, json!([[0, ["c", "abcdefgh", "", 8, 15, 30000]]]));
     }
@@ -222,7 +304,8 @@ mod tests {
 
     #[test]
     fn a_string_that_is_not_a_tag_is_field_one() {
-        // The channel's session reply and chooseServer's reply both start with real data.
+        // The channel's session reply and chooseServer's reply both start with real data. Shapes
+        // from live findings V5, V6 and V8; every value is invented.
         let v = read("[\"c\",\"abcdefgh\",\"\",8,15,30000]").unwrap();
         assert_eq!(field(&v, 1), Some(&json!("c")));
         assert_eq!(field(&v, 6), Some(&json!(30000)));
