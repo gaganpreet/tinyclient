@@ -1,0 +1,31 @@
+docs/product/08-sign-in-accounts.md
+  s_df8053a480300c::t_fcdbbf05c0a508 13,18-19,94,122,138
+site/docs/networks.html
+  s_df8053a480300c::t_55d60b068b114f 9,63,152-165,195,208
+docs/architecture.md
+  s_df8053a480300c::t_e8bf4b1aabdedd 17,414,423,428-430,436,482-483
+  s_df8053a480300c::t_eb52542e345459 148-153
+site/assets/networks/google-chat.svg
+  s_df8053a480300c::t_55d60b068b114f 1
+README.md
+  s_df8053a480300c::t_fd498c5aa2cd55 50,74,98,101,104,459,461,504,524
+  s_df8053a480300c::t_8b3666134a3f2d 60
+site/site.js
+  s_df8053a480300c::t_7b2e640abfffa2 247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0b7c14f2048449051c6f5b2bdd4299e3db67feb4",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
