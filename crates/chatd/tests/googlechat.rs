@@ -1094,6 +1094,24 @@ fn unread_conversations_are_warmed_once_however_often_the_first_connect_is_tried
 }
 
 #[test]
+fn messages_for_conversations_the_tree_lacks_bring_one_listing_however_many_come() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(2));
+    let (listings, aid) = (world.fake.rpc("paginated_world").len(), world.fake.aid());
+
+    // A space not joined (never listed) twice, and two more the listing does not hold.
+    world.fake.push_message(INVITED, "fakeMsg0701", ADA, "Join us?");
+    world.fake.push_message("AAAAfakeX1", "fakeMsg0702", ADA, "Over here.");
+    world.fake.push_message("AAAAfakeX2", "fakeMsg0703", BO, "And here.");
+    world.fake.push_message(INVITED, "fakeMsg0704", ADA, "Still there?");
+    world.until("the four messages to be read", || (world.fake.aid() >= aid + 4).then_some(()));
+    world.settled(Duration::from_secs(2));
+    assert_eq!(world.fake.rpc("paginated_world").len(), listings + 1, "one listing for all of them");
+    assert!(world.conversation(&ours(INVITED)).is_none(), "a space I have not joined was listed");
+}
+
+#[test]
 fn a_429_is_waited_out_once_and_a_second_is_given_up() {
     let world = World::start();
     world.ready();

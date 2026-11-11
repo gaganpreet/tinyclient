@@ -71,7 +71,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sync::Cursor;
 
 /// The account's name until the session names it.
@@ -105,6 +105,11 @@ const WARM_MOST: usize = 5;
 /// The most previews asked for in one `Previews` command, one a second.
 const PREVIEWS_MOST: usize = 5;
 const PREVIEW_GAP: Duration = Duration::from_secs(1);
+/// However many conversations the tree does not hold speak on the stream, at most one listing is
+/// asked for them in this long, and never two for one conversation in a run: one that stays
+/// unknown (hidden, blocked, not joined) is not asked about again, so nothing here can crawl. A
+/// choice the user can revisit; a message in the window is left to the next listing.
+const LISTING_GAP: Duration = Duration::from_secs(60);
 /// The most conversations whose cursors and newest message time are held. The listing itself is
 /// capped at 2000 rows (`sync`); this only bounds what an odd stream could add.
 const HELD_MOST: usize = 4000;
@@ -211,11 +216,35 @@ struct Held {
     /// Per conversation, the newest message seen and its time in µs, so a read mark sends the
     /// message's exact time (the store keeps only milliseconds).
     newest: HashMap<String, (String, i64)>,
-    /// Conversations a message arrived for that the tree did not have, already asked about once.
-    unknown: HashSet<String>,
+    /// Conversations a message arrived for that the tree did not have, and the listings asked
+    /// for them.
+    unknown: Unknown,
     /// Per conversation, the newest conversation revision an event carried (envelope field 7),
     /// µs: where `catch_up_group` starts (live findings 2, V11).
     groups: HashMap<String, i64>,
+}
+
+/// The conversations already asked about with a listing refresh, and when the last one went.
+#[derive(Default)]
+struct Unknown {
+    asked: HashSet<String>,
+    last: Option<Instant>,
+}
+
+impl Unknown {
+    /// Whether a listing may be asked for `id` now: once per conversation per run, at most
+    /// [`HELD_MOST`] of them, and one listing per [`LISTING_GAP`] for all of them together.
+    fn may_ask(&mut self, id: &str, now: Instant) -> bool {
+        if self.asked.contains(id) || self.asked.len() >= HELD_MOST {
+            return false;
+        }
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) < LISTING_GAP) {
+            return false;
+        }
+        self.asked.insert(id.to_owned());
+        self.last = Some(now);
+        true
+    }
 }
 
 impl Live {
@@ -590,14 +619,14 @@ impl Live {
     }
 
     /// A message came for a conversation the tree does not hold (one started elsewhere): one
-    /// listing refresh, once per conversation. True when the conversation is now known.
+    /// listing refresh, at most once per conversation and once per [`LISTING_GAP`] in all. True
+    /// when the conversation is now known.
     fn ask_listing_for(&self, id: &str) -> bool {
         if self.closed().is_some() {
             return false;
         }
         {
-            let mut held = self.held();
-            if held.unknown.len() >= HELD_MOST || !held.unknown.insert(id.to_owned()) {
+            if !self.held().unknown.may_ask(id, Instant::now()) {
                 return false;
             }
         }
@@ -894,6 +923,26 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(warmed, unread[..WARM_MOST]);
+    }
+
+    #[test]
+    fn an_unknown_conversation_is_asked_about_once_and_all_of_them_once_a_window() {
+        let mut unknown = Unknown::default();
+        let start = Instant::now();
+        assert!(unknown.may_ask("s.AAAAfakeX1", start));
+        // Others inside the window wait; none of them is counted as asked.
+        assert!(!unknown.may_ask("s.AAAAfakeX2", start + LISTING_GAP / 2));
+        assert!(!unknown.may_ask("s.AAAAfakeX1", start + LISTING_GAP / 2));
+        // After it, each is asked about once, and one asked about already never again.
+        assert!(unknown.may_ask("s.AAAAfakeX2", start + LISTING_GAP));
+        assert!(!unknown.may_ask("s.AAAAfakeX1", start + LISTING_GAP * 3));
+        assert!(!unknown.may_ask("s.AAAAfakeX2", start + LISTING_GAP * 3));
+        assert!(unknown.may_ask("s.AAAAfakeX3", start + LISTING_GAP * 3));
+
+        // Bounded: past the cap, nothing new is asked about.
+        let mut full = Unknown::default();
+        full.asked.extend((0..HELD_MOST).map(|n| format!("s.fake{n}")));
+        assert!(!full.may_ask("s.AAAAfakeX4", start));
     }
 
     #[test]
