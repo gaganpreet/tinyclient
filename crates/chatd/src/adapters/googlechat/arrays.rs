@@ -163,24 +163,79 @@ pub struct Fault {
 /// Reads an `/api` reply: the `)]}'` prefix is required, the text is parsed within `REPLY`, and a
 /// top-level `er` message becomes a `Fault`. A reply that cannot be read is a `Fault` with
 /// neither field.
-pub fn reply(_text: &str) -> Result<Value, Fault> {
-    todo!()
+///
+/// The answer is the reply's message, its type tag still in place: the text is
+/// `[[ "<tag>", f1, … ]]` (V4), so the message is the outer array's one element. A body that is
+/// the message itself, with no outer array, is taken as it is.
+pub fn reply(text: &str) -> Result<Value, Fault> {
+    let unreadable = Fault { status: None, code: None };
+    // The prefix is what makes the body unusable as a script; a body without it is not a reply
+    // from the `/api` endpoints (V4), whatever it parses as.
+    if !text.trim_start().starts_with(")]}'") {
+        return Err(unreadable);
+    }
+    let outer = parse(text, REPLY).ok_or(unreadable.clone())?;
+    let wrapped = outer.as_array().is_some_and(|items| items.len() == 1 && items[0].is_array());
+    let message = match outer.as_array().and_then(|items| items.first()) {
+        Some(_) if wrapped => {
+            let Value::Array(mut items) = outer else { return Err(unreadable) };
+            items.swap_remove(0)
+        }
+        Some(_) => outer,
+        None => return Err(unreadable),
+    };
+    if tag(&message) == Some("er") {
+        return Err(Fault {
+            status: field(&message, 5).and_then(int),
+            code: field(&message, 9).and_then(int),
+        });
+    }
+    Ok(message)
 }
 
 /// The message's type tag (`dfe.*` or `er`), if it has one.
-pub fn tag(_v: &Value) -> Option<&str> {
-    todo!()
+pub fn tag(v: &Value) -> Option<&str> {
+    v.as_array()?.first()?.as_str().filter(|s| is_tag(s))
 }
 
 /// An int written as a JSON number or as a decimal string (64-bit values come as strings, V4).
-pub fn int(_v: &Value) -> Option<i64> {
-    todo!()
+pub fn int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
 }
 
 /// A bool written as `true`/`false` or as `1`/`0` (V4).
-pub fn flag(_v: &Value) -> Option<bool> {
-    todo!()
+pub fn flag(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => match n.as_i64()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
 }
+
+/// How the request header at field 100 is written: at its place in the array, after 99
+/// entries of `null`, or in a final object `{"100": …}`. A reader takes both (spec §4), so the
+/// choice only decides whether we look like the browser.
+///
+/// Not yet checked against capture1 (design §8, "checks on our own files"): the unit that wrote
+/// this could not open the captures. Padded is the form a Closure protobuf array takes when its
+/// message declares no extensions, which these do not seem to. Flip this one constant if the
+/// redacted `list_topics` request shows the object.
+const HIGH_FIELDS_IN_OBJECT: bool = false;
+
+/// The first field written in the final object when `HIGH_FIELDS_IN_OBJECT` is set.
+const OBJECT_FROM: u32 = 100;
+
+/// No request has a field above 100, so a larger number is a bug, not data. It is ignored
+/// rather than padding a body with millions of `null`s.
+const MAX_FIELD: u32 = 1000;
 
 /// Builds one request body, field by field: element n-1 is field n, and fields not set are
 /// `null`. Requests carry no type tag (V4).
@@ -189,46 +244,85 @@ pub struct Body(Vec<Value>);
 
 impl Body {
     pub fn new() -> Body {
-        todo!()
+        Body(Vec::new())
+    }
+
+    fn set(&mut self, field: u32, value: Value) {
+        debug_assert!((1..=MAX_FIELD).contains(&field), "field {field}");
+        if !(1..=MAX_FIELD).contains(&field) {
+            return;
+        }
+        let index = field as usize - 1;
+        if self.0.len() <= index {
+            self.0.resize(index + 1, Value::Null);
+        }
+        self.0[index] = value;
     }
 
     /// A small int, written as a JSON number.
-    pub fn int(&mut self, _field: u32, _value: i64) {
-        todo!()
+    pub fn int(&mut self, field: u32, value: i64) {
+        self.set(field, Value::from(value));
     }
 
     /// A 64-bit value such as a time in µs or an id, written as a decimal string, as the web
     /// client writes them.
-    pub fn long(&mut self, _field: u32, _value: i64) {
-        todo!()
+    pub fn long(&mut self, field: u32, value: i64) {
+        self.set(field, Value::String(value.to_string()));
     }
 
-    pub fn bool(&mut self, _field: u32, _value: bool) {
-        todo!()
+    /// Written as `1` or `0`: the web client's `create_topic` carries field 8 as `1` (V16), so
+    /// that is how it writes a bool.
+    pub fn bool(&mut self, field: u32, value: bool) {
+        self.set(field, Value::from(u8::from(value)));
     }
 
-    pub fn str(&mut self, _field: u32, _value: &str) {
-        todo!()
+    pub fn str(&mut self, field: u32, value: &str) {
+        self.set(field, Value::String(value.to_owned()));
     }
 
     /// A nested message, built by `build`.
-    pub fn msg(&mut self, _field: u32, _build: impl FnOnce(&mut Body)) {
-        todo!()
+    pub fn msg(&mut self, field: u32, build: impl FnOnce(&mut Body)) {
+        let mut inner = Body::new();
+        build(&mut inner);
+        self.set(field, inner.into_value());
     }
 
     /// A repeated field.
-    pub fn list(&mut self, _field: u32, _values: impl IntoIterator<Item = Value>) {
-        todo!()
+    pub fn list(&mut self, field: u32, values: impl IntoIterator<Item = Value>) {
+        self.set(field, Value::Array(values.into_iter().collect()));
     }
 
     /// A value written as it is, such as the capability array copied from the capture.
-    pub fn raw(&mut self, _field: u32, _value: Value) {
-        todo!()
+    pub fn raw(&mut self, field: u32, value: Value) {
+        self.set(field, value);
+    }
+
+    /// The message as a JSON value, its high fields placed as `HIGH_FIELDS_IN_OBJECT` says.
+    pub fn into_value(self) -> Value {
+        let mut items = self.0;
+        // A field set to null, last, would be an entry the browser does not write.
+        while items.last().is_some_and(Value::is_null) {
+            items.pop();
+        }
+        let from = OBJECT_FROM as usize - 1;
+        if HIGH_FIELDS_IN_OBJECT && items.len() > from {
+            let high: serde_json::Map<String, Value> = items
+                .drain(from..)
+                .enumerate()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(i, v)| ((OBJECT_FROM as usize + i).to_string(), v))
+                .collect();
+            while items.last().is_some_and(Value::is_null) {
+                items.pop();
+            }
+            items.push(Value::Object(high));
+        }
+        Value::Array(items)
     }
 
     /// The JSON text. Field 100 (the request header) is written the way the web client writes it.
     pub fn finish(self) -> String {
-        todo!()
+        self.into_value().to_string()
     }
 }
 
@@ -295,11 +389,12 @@ mod tests {
 
     #[test]
     fn an_error_reply_is_read_after_its_tag() {
-        let reply = read(")]}'\n[[\"er\",null,null,null,403,null,null,null,7]]").unwrap();
+        // Live findings V4: status 403 at field 5 and code 7 at field 9, counted after the tag.
+        let reply = read(")]}'\n[[\"er\",null,null,null,null,403,null,null,null,7]]").unwrap();
         let error = field(&reply, 1).unwrap();
         assert_eq!(error.get(0).and_then(Value::as_str), Some("er"));
-        assert_eq!(field(error, 4), Some(&json!(403)));
-        assert_eq!(field(error, 8), Some(&json!(7)));
+        assert_eq!(field(error, 5), Some(&json!(403)));
+        assert_eq!(field(error, 9), Some(&json!(7)));
     }
 
     #[test]
@@ -403,6 +498,172 @@ mod tests {
         assert_eq!(wire::get(&bytes, 1), Some(wire::Value::Varint(1_762_800_000_000_000)));
         let Some(wire::Value::Bytes(group)) = wire::get(&bytes, 2) else { panic!("no field 2") };
         assert_eq!(wire::get(group, 1), Some(wire::Value::Bytes(&b"AAAAbcdEfgh"[..])));
+    }
+
+    #[test]
+    fn a_reply_needs_its_prefix_and_answers_with_its_message() {
+        let message = reply(")]}'\n[[\"dfe.rs.mgrs\",[null,\"1762800000000000\"],[\"1762800000000001\"]]]").unwrap();
+        assert_eq!(tag(&message), Some("dfe.rs.mgrs"));
+        assert_eq!(field(&message, 2), Some(&json!(["1762800000000001"])));
+        // Leading white space before the prefix is allowed; no prefix is not a reply.
+        assert!(reply("\n)]}'\n[[\"dfe.hb.hbr\"]]").is_ok());
+        let none = Fault { status: None, code: None };
+        assert_eq!(reply("[[\"dfe.hb.hbr\"]]"), Err(none.clone()));
+        assert_eq!(reply(""), Err(none.clone()));
+        assert_eq!(reply(")]}'\n"), Err(none.clone()));
+        assert_eq!(reply(")]}'\n[]"), Err(none.clone()));
+        assert_eq!(reply(")]}'\n[[1,"), Err(none));
+        // A message given bare, not inside an outer array, is taken as it is.
+        let bare = reply(")]}'\n[\"dfe.hb.hbr\",1]").unwrap();
+        assert_eq!(field(&bare, 1), Some(&json!(1)));
+    }
+
+    #[test]
+    fn an_er_reply_is_a_fault_with_its_status_and_code() {
+        // Live findings V4: 403 at field 5 and 7 at field 9, here once as numbers, once as text.
+        let fault = reply(")]}'\n[[\"er\",null,null,null,null,403,null,null,null,7]]").unwrap_err();
+        assert_eq!(fault, Fault { status: Some(403), code: Some(7) });
+        let fault = reply(")]}'\n[[\"er\",,,,,\"429\"]]").unwrap_err();
+        assert_eq!(fault, Fault { status: Some(429), code: None });
+        // A tag that only starts like `er` is not an error.
+        assert!(reply(")]}'\n[[\"error\",1]]").is_ok());
+    }
+
+    #[test]
+    fn tags_are_only_the_forms_seen() {
+        assert_eq!(tag(&json!(["dfe.w.ws", 1])), Some("dfe.w.ws"));
+        assert_eq!(tag(&json!(["er"])), Some("er"));
+        assert_eq!(tag(&json!(["c", "abcdefgh"])), None);
+        assert_eq!(tag(&json!([1, "dfe.x"])), None);
+        assert_eq!(tag(&json!("dfe.x")), None);
+        assert_eq!(tag(&json!([])), None);
+    }
+
+    #[test]
+    fn ints_come_as_numbers_or_decimal_strings() {
+        assert_eq!(int(&json!(7)), Some(7));
+        assert_eq!(int(&json!(-3)), Some(-3));
+        assert_eq!(int(&json!("1762800000000000")), Some(1_762_800_000_000_000));
+        assert_eq!(int(&json!("9223372036854775807")), Some(i64::MAX));
+        // Larger than 64 bits, a fraction, or not a number at all.
+        assert_eq!(int(&json!("99999999999999999999")), None);
+        assert_eq!(int(&json!(1.5)), None);
+        assert_eq!(int(&json!("12a")), None);
+        assert_eq!(int(&json!(true)), None);
+        assert_eq!(int(&json!(null)), None);
+        assert_eq!(int(&json!([1])), None);
+    }
+
+    #[test]
+    fn flags_come_as_bools_or_one_and_zero() {
+        assert_eq!(flag(&json!(true)), Some(true));
+        assert_eq!(flag(&json!(false)), Some(false));
+        assert_eq!(flag(&json!(1)), Some(true));
+        assert_eq!(flag(&json!(0)), Some(false));
+        assert_eq!(flag(&json!(2)), None);
+        assert_eq!(flag(&json!("1")), None);
+        assert_eq!(flag(&json!(null)), None);
+    }
+
+    #[test]
+    fn a_body_writes_each_field_at_its_place() {
+        let mut body = Body::new();
+        body.int(2, 40);
+        body.long(4, 1_762_800_000_000_000);
+        body.bool(5, true);
+        body.bool(6, false);
+        body.str(7, "AAAAfake01x");
+        body.msg(8, |inner| inner.msg(1, |space| space.str(1, "AAAAfake01")));
+        body.list(9, [json!(3), json!(1), json!(4)]);
+        body.raw(10, json!([null, 2]));
+        body.msg(11, |_| {});
+        let text = body.finish();
+        assert_eq!(
+            text,
+            r#"[null,40,null,"1762800000000000",1,0,"AAAAfake01x",[["AAAAfake01"]],[3,1,4],[null,2],[]]"#
+        );
+        // What the writer makes, the reader reads back.
+        let v = parse(&text, REPLY).unwrap();
+        assert_eq!(field(&v, 1), None);
+        assert_eq!(field(&v, 2).and_then(int), Some(40));
+        assert_eq!(field(&v, 4).and_then(int), Some(1_762_800_000_000_000));
+        assert_eq!(field(&v, 5).and_then(flag), Some(true));
+        assert_eq!(field(&v, 6).and_then(flag), Some(false));
+        assert_eq!(field(&v, 7), Some(&json!("AAAAfake01x")));
+        let space = field(field(&v, 8).unwrap(), 1).unwrap();
+        assert_eq!(field(space, 1), Some(&json!("AAAAfake01")));
+        assert_eq!(field(&v, 11), Some(&json!([])));
+        assert_eq!(field(&v, 12), None);
+    }
+
+    #[test]
+    fn a_body_with_nothing_set_or_a_null_last_is_trimmed() {
+        assert_eq!(Body::new().finish(), "[]");
+        let mut body = Body::new();
+        body.int(1, 1);
+        body.raw(3, Value::Null);
+        assert_eq!(body.finish(), "[1]");
+        // A field set twice keeps the second value.
+        let mut body = Body::new();
+        body.str(1, "a");
+        body.str(1, "b");
+        assert_eq!(body.finish(), r#"["b"]"#);
+    }
+
+    #[test]
+    fn field_100_is_written_in_the_chosen_form_and_reads_back() {
+        let mut body = Body::new();
+        body.int(2, 32);
+        body.msg(100, |header| {
+            header.int(1, 0);
+            header.int(2, 3);
+        });
+        let text = body.finish();
+        if HIGH_FIELDS_IN_OBJECT {
+            assert_eq!(text, r#"[null,32,{"100":[0,3]}]"#);
+        } else {
+            assert!(text.starts_with("[null,32,null,null,"), "{text}");
+            assert!(text.ends_with(",null,[0,3]]"), "{text}");
+            assert_eq!(parse(&text, REPLY).unwrap().as_array().unwrap().len(), 100);
+        }
+        let v = parse(&text, REPLY).unwrap();
+        assert_eq!(field(&v, 2).and_then(int), Some(32));
+        assert_eq!(field(&v, 100), Some(&json!([0, 3])));
+        for f in 3..100 {
+            assert_eq!(field(&v, f), None, "field {f}");
+        }
+    }
+
+    #[test]
+    fn a_field_number_out_of_range_is_not_written() {
+        // Release builds ignore it; debug builds stop at the assertion, which is what a test
+        // of a bug wants. Only the release behaviour is checked here.
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let mut body = Body::new();
+        body.int(0, 1);
+        body.int(MAX_FIELD + 1, 1);
+        assert_eq!(body.finish(), "[]");
+    }
+
+    #[test]
+    fn a_tagged_section_inside_a_tagged_reply_reads_by_field() {
+        // The shape of a paginated_world reply (live findings V12): sections tagged `dfe.w.ws`
+        // at field 1, a token at 2, the user revision at 3 and the flat list at 4. Invented values.
+        let message = reply(concat!(
+            ")]}'\n[[\"dfe.w.pw\",[[\"dfe.w.ws\",null,null,null,[1,2],null,\"tokenfake01\"]],",
+            "\"ctokfake0001\",[\"1762800000000000\"],[[[[\"AAAAfake01\"]]]]]]"
+        ))
+        .unwrap();
+        assert_eq!(tag(&message), Some("dfe.w.pw"));
+        let sections = field(&message, 1).and_then(Value::as_array).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(tag(&sections[0]), Some("dfe.w.ws"));
+        assert_eq!(field(&sections[0], 4), Some(&json!([1, 2])));
+        assert_eq!(field(&sections[0], 6), Some(&json!("tokenfake01")));
+        let revision = field(&message, 3).unwrap();
+        assert_eq!(field(revision, 1).and_then(int), Some(1_762_800_000_000_000));
     }
 
     #[test]
