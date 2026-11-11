@@ -1693,6 +1693,11 @@ impl Chat {
         if network == Network::Tiny {
             return error(ErrorCode::Unsupported, "A Tiny server signs in in the sheet, not in a window.");
         }
+        // Google Chat's helper prints cookies, not a session: the sheet's flow loads Chat with
+        // them to learn the account before anything is kept (`googlechat::signin`).
+        if network == Network::GoogleChat {
+            return error(ErrorCode::Unsupported, "Google Chat signs in in the sheet, not in a window.");
+        }
         // A scratch directory signs nobody in. A test may still name a helper of its own, to
         // see what it is run with and how its answer is told; its session is never kept.
         // A phone shows the page in its own web view (`protocol::web_sign_in`) and the same

@@ -1308,3 +1308,23 @@ fn signing_in_runs_the_helper_reads_the_page_and_keeps_the_account_and_a_closed_
     assert_eq!((page.header("user-agent"), page.header("accept-language")), (Some(agent()), Some(LOCALE)));
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn the_windows_own_helper_path_refuses_google_chat_and_runs_no_helper() {
+    // The window asks for Google Chat through the sheet. A `SignIn` (the helper-window path the
+    // web networks use) would keep the helper's cookies as if they were a session, so it is
+    // refused before any helper runs.
+    let scratch = std::env::temp_dir().join(format!("tinyclient-gchat-window-{}", std::process::id()));
+    let helper = stand_in_helper(&scratch);
+    std::fs::write(scratch.join("out"), fake::helper_output(agent())).unwrap();
+    std::fs::write(scratch.join("code"), "0").unwrap();
+    let vars = [("TINYCLIENT_LOGIN", helper.to_str().unwrap()), ("TINYCLIENT_LOGIN_DIR", scratch.to_str().unwrap())];
+    let world = World::with(None, &vars);
+    match world.ask(Request::SignIn { network: Network::GoogleChat, at: None }) {
+        Response::Error { code: protocol::ErrorCode::Unsupported, detail } => assert!(detail.contains("sheet"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!scratch.join("args").exists(), "the helper ran");
+    assert!(world.status().is_none() && world.fake.calls().is_empty());
+    let _ = std::fs::remove_dir_all(&scratch);
+}

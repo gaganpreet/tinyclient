@@ -173,8 +173,7 @@ pub fn open(network: Network, cx: &mut Context<Shell>) -> bool {
     }
     // On a phone there is no helper window to come back from: Discord, Slack and Teams get a page
     // of their own that says what happens next, then hand over (`Face::Web`).
-    let native = matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny);
-    if !native && !phone::active() {
+    if !in_sheet(network) && !phone::active() {
         return false;
     }
     let shell = cx.entity().downgrade();
@@ -329,9 +328,19 @@ fn waiting_for(network: Network) -> SignInStep {
         SignInStep::Invite { server: String::new(), problem: None }
     } else if network == Network::Messages {
         SignInStep::Browser { server: "https://messages.google.com".into(), provider: "Google".into(), waiting: false, problem: None }
+    } else if network == Network::GoogleChat {
+        SignInStep::Browser { server: "https://chat.google.com".into(), provider: "Google".into(), waiting: false, problem: None }
     } else {
         waiting()
     }
+}
+
+/// The networks whose sign-in chatd runs step by step and this sheet draws. Google Chat is one:
+/// its browser helper prints cookies, and chatd has to load Chat with them before there is an
+/// account to keep (`adapters/googlechat/signin.rs`), so the window's own helper path cannot
+/// sign it in.
+fn in_sheet(network: Network) -> bool {
+    matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::GoogleChat | Network::Tiny)
 }
 
 /// `TINYCLIENT_SIGNIN` names a sheet. Tiny's label is "Tiny server"; `tiny` opens it too.
@@ -474,7 +483,7 @@ impl Sheet {
         self.network = network;
         self.local_servers = None;
         self.clear_fields(cx);
-        if !matches!(network, Network::Telegram | Network::Signal | Network::Messages | Network::Tiny) {
+        if !in_sheet(network) {
             self.face = Some(Face::Web { started: false });
             self.refocus = true;
             cx.notify();
@@ -688,6 +697,14 @@ impl Sheet {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Return on a step with nothing to type: the browser step's button, before the browser is
+    /// open. Elsewhere it does nothing here; a field takes its own Return first.
+    fn enter(&mut self, cx: &mut Context<Sheet>) {
+        if matches!(&self.face, Some(Face::Step(step)) if opens_browser_on_return(step)) {
+            self.answer(SignInInput::OpenBrowser, cx);
+        }
     }
 
     fn answered(&mut self, epoch: u64, revision: u64, answer: io::Result<Response>, cx: &mut Context<Sheet>) {
@@ -1353,6 +1370,12 @@ fn run_your_own() -> Div {
         }))
 }
 
+/// Whether Return presses the step's main button: only the browser step that has not opened the
+/// browser yet, whose one button is "Continue".
+fn opens_browser_on_return(step: &SignInStep) -> bool {
+    matches!(step, SignInStep::Browser { waiting: false, .. })
+}
+
 /// The browser step's button after it stopped: the provider by name, when the server gave one.
 fn continue_words(provider: &str) -> String {
     match provider.trim() {
@@ -1586,9 +1609,10 @@ impl Render for Sheet {
             .key_context("SignIn")
             .on_action(cx.listener(|this, _: &super::CloseTop, _, cx| this.close(true, cx)))
             .on_action(cx.listener(|this, _: &super::FocusNext, window, cx| this.tab(window, cx)))
-            .on_action(cx.listener(|this, _: &super::FocusPrevious, window, cx| this.tab(window, cx)));
+            .on_action(cx.listener(|this, _: &super::FocusPrevious, window, cx| this.tab(window, cx)))
+            .on_action(cx.listener(|this, _: &super::ListOpen, _, cx| this.enter(cx)));
         let root = swallow!(
-            root, ListOpen, ListUp, ListDown, ListFold, ListUnfold, MarkRead, Switcher, Back, Forward, UpLevel, ToggleSidebar,
+            root, ListUp, ListDown, ListFold, ListUnfold, MarkRead, Switcher, Back, Forward, UpLevel, ToggleSidebar,
             CloseRight, NextRow, PreviousRow, NextUnread, PreviousUnread, Place1, Place2, Place3, Place4, Place5, Place6, Place7,
             Place8, Place9
         );
@@ -1707,6 +1731,17 @@ mod tests {
         assert_eq!(step_problem(&SignInStep::Failed { reason: "no".into() }), None);
         let told = SignInStep::Browser { server: "https://chat.example".into(), provider: "Tinyauth".into(), waiting: false, problem: Some(SignInProblem::NotMember) };
         assert_eq!(step_problem(&told), Some(&SignInProblem::NotMember));
+    }
+
+    #[test]
+    fn google_chat_signs_in_in_the_sheet_and_return_continues_to_the_browser() {
+        assert!(in_sheet(Network::GoogleChat) && in_sheet(Network::Messages) && !in_sheet(Network::Discord));
+        let first = waiting_for(Network::GoogleChat);
+        assert_eq!(first, SignInStep::Browser { server: "https://chat.google.com".into(), provider: "Google".into(), waiting: false, problem: None });
+        assert!(opens_browser_on_return(&first));
+        let open = SignInStep::Browser { server: "https://chat.google.com".into(), provider: "Google".into(), waiting: true, problem: None };
+        assert!(!opens_browser_on_return(&open));
+        assert!(!opens_browser_on_return(&waiting()));
     }
 
     #[test]
