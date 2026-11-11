@@ -85,6 +85,10 @@ const SEND_HEARTBEAT: bool = false;
 /// What a command answers, with no call made, once Google Chat signed the account out.
 const SIGN_IN_AGAIN: &str = "Google Chat needs you to sign in again.";
 
+/// What the account says after Google limited the reconnect twice. It goes at the next connect
+/// that works.
+const SLOWED: &str = "Google Chat asked tinyclient to slow down. It will try again in a while.";
+
 /// After the live session is lost, the next attempt waits this long, doubling each time it
 /// fails, up to [`RESTART_CEILING`], with up to a quarter more at random so many clients never
 /// retry in step. The browser doubles from about 1 s up to about 8 minutes (live findings 2,
@@ -390,9 +394,14 @@ impl Live {
     /// with [`RESTART_FIRST`] to [`RESTART_CEILING`] between attempts. The new session resumes
     /// the stream from `resume`; when it cannot (nothing to resume from, or a new registration),
     /// the gap is repaired at once. Answers the session and whether it was repaired.
+    ///
+    /// A 429 is waited out in full (its Retry-After) and the session tried once more; a second
+    /// one is said on the account and the ladder ends, so the next try is `keep_connected`'s own,
+    /// after its backoff (rule 7).
     fn restart(&self, registration: &mut Registration, resume: Option<Resume>) -> Result<(Channel, bool), Failure> {
         let ctx = &self.ctx;
         let mut wait = RESTART_FIRST;
+        let mut limited = false;
         loop {
             if ctx.stopped() {
                 return Err(Failure::Dropped("stopped".to_owned()));
@@ -413,7 +422,14 @@ impl Live {
                     return Ok((reconnected.channel, repair));
                 }
                 Err(err @ (CallError::SignedOut(_) | CallError::NeedsAttention(_))) => return Err(self.failure(err)),
-                Err(CallError::Limited { retry_after }) => retry_after.max(wait),
+                Err(CallError::Limited { retry_after }) => {
+                    if std::mem::replace(&mut limited, true) {
+                        self.save_cookies();
+                        ctx.attention(SLOWED);
+                        return Err(Failure::Dropped("Google Chat limited the reconnect twice".to_owned()));
+                    }
+                    retry_after.max(wait)
+                }
                 Err(err) => {
                     tracing::info!("googlechat: reconnecting failed: {}", super::net::redact(&format!("{err:?}")));
                     wait

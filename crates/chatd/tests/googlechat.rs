@@ -1136,6 +1136,32 @@ fn a_429_is_waited_out_once_and_a_second_is_given_up() {
 }
 
 #[test]
+fn a_reconnect_limited_twice_says_so_and_stops_until_the_next_connect_clears_it() {
+    let world = World::start();
+    world.ready();
+    world.settled(Duration::from_secs(2));
+
+    // Each try of the ladder: chooseServer refused, then the renewal limited (the call itself
+    // waits out one 429 and is limited again).
+    world.fake.refuse_choose_server(2);
+    for _ in 0..4 {
+        world.fake.script("paginated_world", Reply::too_many(1));
+    }
+    world.fake.lose_session();
+    let said = world.until("the account to say it was slowed", || world.status().map(|status| status.required).filter(|required| !required.is_empty()));
+    assert!(said.contains("slow down"), "{said}");
+
+    // The ladder stopped; the next connect (keep_connected's) loads the page and works, and the
+    // words go.
+    world.until("the next connect", || world.status().filter(|status| status.link == Link::Connected && status.required.is_empty()));
+    world.settled(Duration::from_secs(2));
+    let renewals = world.fake.rpc("paginated_world");
+    assert_eq!(renewals.len(), 4, "the limited renewal was tried more than twice");
+    assert!(renewals[2].at - renewals[1].at >= Duration::from_secs(1), "the second try did not wait out Retry-After");
+    assert_eq!(world.fake.bootstraps().len(), 2, "one new page, from the next connect");
+}
+
+#[test]
 fn rotated_cookies_are_saved_and_sent_and_a_cleared_one_is_dropped() {
     let fake = Fake::start();
     fake.set_cookie_once("/", &["__Secure-3PSIDTS=fake3PSIDTS0002; Domain=.google.com; Path=/; Secure; HttpOnly"]);
