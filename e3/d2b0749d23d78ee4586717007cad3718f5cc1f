@@ -1,0 +1,23 @@
+crates/chatd/src/adapters/googlechat/pblite.rs
+  s_df8053a480300c::t_f5efed18b4932d 4-10,14-16,18-81,85-263
+crates/chatd/src/adapters/googlechat/wire.rs
+  s_df8053a480300c::t_b0b388c1fe3acd 311
+  s_df8053a480300c::t_88df779ac04143 3-16,27-41,44-45,48-50,53-54,57-60,64-68,95-142,149-154,159-162,169-310,312-358
+  s_df8053a480300c::t_3e677f8266dbff 359
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e3d2b0749d23d78ee4586717007cad3718f5cc1f",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
