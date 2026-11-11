@@ -146,6 +146,8 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         watches: WatchIds::default(),
         held: Mutex::default(),
     });
+    // Every wait inside a call (a 429's, the channel's retry) ends when the adapter stops.
+    live.api.set_halt(Arc::new(live.ctx.clone()));
     let socket = live.clone();
     std::thread::Builder::new()
         .name("googlechat-link".into())

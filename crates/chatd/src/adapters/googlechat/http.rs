@@ -17,7 +17,7 @@
 use super::boot::{self, Boot, Page};
 use super::session;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,26 @@ pub struct Api {
     counter: AtomicU32,
     /// When the last request went out, for [`GAP`].
     asked: Mutex<Option<Instant>>,
+    /// The adapter's stop and its one interruptible wait, once the glue gives them.
+    halt: OnceLock<Arc<dyn Halt>>,
+}
+
+/// The adapter's stop as the calls see it: whether it was stopped, and a wait that a stop cuts
+/// short (`Context::pause`). One wakeup however long the wait: never a loop of short sleeps.
+pub trait Halt: Send + Sync {
+    fn stopped(&self) -> bool;
+    /// Waits for `time`, or less if the adapter is stopped meanwhile. True if it was stopped.
+    fn pause(&self, time: Duration) -> bool;
+}
+
+impl Halt for crate::adapters::Context {
+    fn stopped(&self) -> bool {
+        crate::adapters::Context::stopped(self)
+    }
+
+    fn pause(&self, time: Duration) -> bool {
+        crate::adapters::Context::pause(self, time)
+    }
 }
 
 /// Why a call did not answer.
@@ -112,6 +132,29 @@ impl Api {
             xsrf: Mutex::new(String::new()),
             counter: AtomicU32::new(0),
             asked: Mutex::new(None),
+            halt: OnceLock::new(),
+        }
+    }
+
+    /// Gives the calls the adapter's stop, so a wait (a 429's, the channel's) ends with it.
+    pub fn set_halt(&self, halt: Arc<dyn Halt>) {
+        let _ = self.halt.set(halt);
+    }
+
+    /// The adapter's stop, once given.
+    pub fn halt(&self) -> Option<Arc<dyn Halt>> {
+        self.halt.get().cloned()
+    }
+
+    /// Waits for `time`, cut short by a stop. True if the adapter was stopped. Without a stop
+    /// (a unit test) it is one plain wait.
+    pub fn pause(&self, time: Duration) -> bool {
+        match self.halt.get() {
+            Some(halt) => halt.pause(time),
+            None => {
+                sleep(time);
+                false
+            }
         }
     }
 
@@ -193,7 +236,9 @@ impl Api {
             match self.call(method, space, &body) {
                 Err(CallError::Limited { retry_after }) if !waited && retry_after <= PATIENCE => {
                     waited = true;
-                    sleep(retry_after);
+                    if self.pause(retry_after) {
+                        return Err(CallError::Dropped("stopped".to_owned()));
+                    }
                 }
                 answer => return answer,
             }
@@ -735,6 +780,31 @@ mod tests {
         let err = api.rpc("a", None, "[]".into()).unwrap_err();
         assert_eq!(err, CallError::Limited { retry_after: Duration::from_secs(120) });
         assert_eq!(fake.seen().len(), 2);
+    }
+
+    /// A test account's context in a store in memory, and the adapter whose drop stops it.
+    fn stoppable() -> (crate::adapters::Adapter, crate::adapters::Context) {
+        let hub = Arc::new(crate::hub::Hub::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let account = protocol::AccountKey { network: protocol::Network::GoogleChat, account: "1000000001".into() };
+        let (adapter, ctx, _inbox) = crate::adapters::local(account, hub);
+        (adapter, ctx)
+    }
+
+    #[test]
+    fn a_stop_cuts_a_429_wait_short() {
+        let (fake, api) = connected(vec![(429, vec!["Retry-After: 25".to_owned()], String::new()), ok("never")]);
+        let (adapter, ctx) = stoppable();
+        api.set_halt(Arc::new(ctx));
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(adapter);
+        });
+        let started = Instant::now();
+        let err = api.rpc("a", None, "[]".into()).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait was not cut short: {:?}", started.elapsed());
+        assert!(matches!(err, CallError::Dropped(_)), "{err:?}");
+        assert_eq!(fake.seen().len(), 2, "a stopped adapter called again");
+        stopper.join().unwrap();
     }
 
     #[test]

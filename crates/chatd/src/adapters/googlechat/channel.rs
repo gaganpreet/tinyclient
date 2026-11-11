@@ -32,7 +32,7 @@
 //! watch, and chooseServer's field 2, which is left out.
 
 use super::boot::{self, Registration};
-use super::http::{Api, CallError};
+use super::http::{Api, CallError, Halt};
 use super::schema::{self, ConversationRef, Event, WireView};
 use super::arrays;
 use crate::adapters::Context;
@@ -198,7 +198,7 @@ impl Channel {
     /// `resume`, the watch goes on from that point; `again` marks a chooseServer after a lost
     /// session, as the browser marks its retries (field 3 = now).
     pub fn open(api: &Api, registration: &Registration, watches: &WatchIds, resume: Option<Resume>, again: bool) -> Result<Channel, CallError> {
-        let result = Channel::open_at(api.base(), api.browser_headers(), registration, watches, timing(), resume, again);
+        let result = Channel::build(api.base(), api.browser_headers(), registration, watches, timing(), resume, again, api.halt());
         if let Ok(channel) = &result {
             let cookies: Vec<&str> = channel.cookies.iter().map(String::as_str).collect();
             if !cookies.is_empty() {
@@ -211,6 +211,8 @@ impl Channel {
         })
     }
 
+    /// As [`Channel::open`], on an address and timing of a test's, with no adapter to stop it.
+    #[cfg(test)]
     fn open_at(
         base: &str,
         headers: Vec<(&'static str, String)>,
@@ -220,7 +222,24 @@ impl Channel {
         resume: Option<Resume>,
         again: bool,
     ) -> Result<Channel, CallError> {
+        Channel::build(base, headers, registration, watches, timing, resume, again, None)
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one private constructor behind open and open_at")]
+    fn build(
+        base: &str,
+        headers: Vec<(&'static str, String)>,
+        registration: &Registration,
+        watches: &WatchIds,
+        timing: Timing,
+        resume: Option<Resume>,
+        again: bool,
+        halt: Option<Arc<dyn Halt>>,
+    ) -> Result<Channel, CallError> {
         let stop = Arc::new(Stop::default());
+        if let Some(halt) = halt {
+            stop.set(halt);
+        }
         let config = ureq::Agent::config_builder()
             .tls_config(crate::tls::config())
             .http_status_as_error(false)
@@ -270,8 +289,9 @@ impl Channel {
     /// As `next`, with each event envelope as the bytes it came as (base64 decoded), before the
     /// schema reads it.
     pub fn next_envelopes(&mut self, ctx: &Context) -> Result<Option<Vec<Vec<u8>>>, CallError> {
-        let stopped = ctx.clone();
-        self.stop.set(Box::new(move || stopped.stopped()));
+        if self.stop.get().is_none() {
+            self.stop.set(Arc::new(ctx.clone()));
+        }
         self.pump(&|| ctx.stopped())
     }
 
@@ -569,16 +589,16 @@ impl Channel {
         }
     }
 
-    /// Waits, waking each tick to see whether the adapter was stopped. True when it was.
+    /// Waits on the adapter's own interruptible wait (`Context::pause`), so a stop ends it at
+    /// once. True when the adapter was stopped. With no adapter (a unit test), one plain wait.
     fn pause(&self, wait: Duration) -> bool {
-        let until = Instant::now() + wait;
-        while Instant::now() < until {
-            if self.stop.stopped() {
-                return true;
+        match self.stop.get() {
+            Some(halt) => halt.pause(wait),
+            None => {
+                std::thread::sleep(wait);
+                false
             }
-            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
         }
-        self.stop.stopped()
     }
 
     fn long_poll(&mut self, attempt: u32) -> Result<Poll, CallError> {
@@ -1036,18 +1056,23 @@ impl Frames {
 const GARBLED: &str = "Google Chat's live channel sent a chunk that could not be read.";
 const TOO_LARGE: &str = "Google Chat's live channel sent a chunk that is too large.";
 
-/// Whether the adapter was stopped, as the read tick sees it. `next` sets it, since `open` has no
-/// `Context`; until then nothing stops a read but the silence limit.
+/// The adapter's stop, as the read tick and the channel's waits see it. `open` takes it from
+/// `Api` (the glue gives it there) and `next` from its `Context`; with neither (a unit test),
+/// nothing stops a read but the silence limit.
 #[derive(Default)]
-struct Stop(Mutex<Option<Box<dyn Fn() -> bool + Send>>>);
+struct Stop(Mutex<Option<Arc<dyn Halt>>>);
 
 impl Stop {
-    fn set(&self, check: Box<dyn Fn() -> bool + Send>) {
-        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(check);
+    fn set(&self, halt: Arc<dyn Halt>) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(halt);
+    }
+
+    fn get(&self) -> Option<Arc<dyn Halt>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     fn stopped(&self) -> bool {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().is_some_and(|check| check())
+        self.get().is_some_and(|halt| halt.stopped())
     }
 }
 
@@ -1653,9 +1678,41 @@ mod tests {
         let timing = Timing { tick: Duration::from_millis(50), silence: Duration::from_secs(30) };
         let mut channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), timing, None, false).unwrap();
         let started = Instant::now();
-        channel.stop.set(Box::new(move || started.elapsed() > Duration::from_millis(200)));
+        channel.stop.set(Arc::new(StopsAfter(started + Duration::from_millis(200))));
         assert_eq!(channel.pump(&|| started.elapsed() > Duration::from_millis(200)).unwrap(), None);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_stop_cuts_the_channels_own_wait_short() {
+        let (base, _) = standard(vec![]);
+        let channel = Channel::open_at(&base, headers(), &registration(), &WatchIds::default(), QUICK, None, false).unwrap();
+        let hub = Arc::new(crate::hub::Hub::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let account = protocol::AccountKey { network: protocol::Network::GoogleChat, account: "1000000001".into() };
+        let (adapter, ctx, _inbox) = crate::adapters::local(account, hub);
+        channel.stop.set(Arc::new(ctx));
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(adapter);
+        });
+        let started = Instant::now();
+        assert!(channel.pause(GET_RETRY_PAUSE * 5), "the wait did not see the stop");
+        assert!(started.elapsed() < Duration::from_secs(3), "the wait ran on after the stop: {:?}", started.elapsed());
+        stopper.join().unwrap();
+    }
+
+    /// Stops once its time has come; its wait is one wait to then at most.
+    struct StopsAfter(Instant);
+
+    impl Halt for StopsAfter {
+        fn stopped(&self) -> bool {
+            Instant::now() >= self.0
+        }
+
+        fn pause(&self, time: Duration) -> bool {
+            std::thread::sleep(time.min(self.0.saturating_duration_since(Instant::now())));
+            self.stopped()
+        }
     }
 
     #[test]
