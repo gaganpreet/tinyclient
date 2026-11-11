@@ -193,6 +193,8 @@ pub fn network_asset(network: Network, points: f32) -> SharedString {
         Network::Teams => "microsoft-teams",
         Network::Signal => "signal",
         Network::Messages => "messages",
+        // Not in `ASSETS` yet, so it draws nothing until its mark is added.
+        Network::GoogleChat => "google-chat",
         Network::Tiny => "tiny",
     };
     format!("networks/{name}.svg@{}", points_key(points.ceil())).into()

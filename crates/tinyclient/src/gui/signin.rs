@@ -984,7 +984,7 @@ impl Sheet {
             Network::Signal => ["Open Signal on your phone.", "Go to Settings > Linked devices > Link new device.", "Point the phone at this code."],
             Network::Messages => unreachable!("Messages uses Google sign-in and emoji confirmation"),
             Network::Tiny => ["Paste the code you were given.", "Continue in your browser.", "Come back here when it's done."],
-            Network::Telegram | Network::Discord | Network::Slack | Network::Teams => ["Open Telegram on your phone.", "Go to Settings > Devices > Link Desktop Device.", "Point the phone at this code."],
+            Network::Telegram | Network::Discord | Network::Slack | Network::Teams | Network::GoogleChat => ["Open Telegram on your phone.", "Go to Settings > Devices > Link Desktop Device.", "Point the phone at this code."],
         };
         // Signal links a computer only from the phone: there is no other way in to offer.
         // On a phone the code cannot be scanned by the phone it is on: the number is the way in,
@@ -1291,6 +1291,7 @@ impl Sheet {
             Network::Signal => "Sign in to Signal",
             Network::Messages => "Sign in to Messages",
             Network::Tiny => "Sign in to Tiny server",
+            Network::GoogleChat => "Sign in to Google Chat",
             Network::Discord | Network::Slack | Network::Teams => "Sign in to Telegram",
         }
     }

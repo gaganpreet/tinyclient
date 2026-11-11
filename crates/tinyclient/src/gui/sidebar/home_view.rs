@@ -98,7 +98,7 @@ impl Shell {
                         read.folders = folders;
                     }
                 }
-                Network::Teams | Network::Signal | Network::Messages => read.chats = whole(network, None, Shelf::Main)?.0,
+                Network::Teams | Network::Signal | Network::Messages | Network::GoogleChat => read.chats = whole(network, None, Shelf::Main)?.0,
                 Network::Slack | Network::Tiny => {}
             }
             Ok(read)

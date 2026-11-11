@@ -218,7 +218,13 @@ fn read_session(network: Network, retry_timeouts: bool) -> Stored {
     #[cfg(target_os = "macos")]
     let _ = retry_timeouts;
     if !enabled() {
-        let name = format!("TINYCLIENT_SESSION_{}", network.label().to_uppercase());
+        // A shell cannot set a name with a space, so Google Chat uses its one word. The others
+        // keep the name they always had, "TINY SERVER" included.
+        let word = match network {
+            Network::GoogleChat => network.word(),
+            _ => network.label(),
+        };
+        let name = format!("TINYCLIENT_SESSION_{}", word.to_uppercase());
         // Scratch-only simulation of a provider whose GetSecret times out until unlocked.
         #[cfg(target_os = "linux")]
         if retry_timeouts && network == Network::Signal && std::env::var_os("TINYCLIENT_TEST_KEYCHAIN_UNLOCK").is_some() {

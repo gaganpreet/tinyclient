@@ -18,6 +18,8 @@
 //! config endpoint, then destroys the profile. It accepts `--at` but the external browser
 //! chooses its own placement. No existing browser profile is opened or read.
 //!
+//! `googlechat` is accepted but not built yet: it exits 3.
+//!
 //! Exit status: 0 with the session; 1 the user closed the window; 3 the page could not be
 //! loaded; 4 the user closed a window showing that their organization blocks this sign-in;
 //! 5 Slack's web client opened signed in but the browser holds no token to read; 64 bad
@@ -61,6 +63,7 @@ fn main() {
         Some("discord") => "discord",
         Some("teams") => "teams",
         Some("messages") => "messages",
+        Some("googlechat") => "googlechat",
         other => {
             tracing::warn!("tinyclient-login: no web sign-in for {other:?}");
             std::process::exit(USAGE);
@@ -72,6 +75,12 @@ fn main() {
             std::process::exit(USAGE);
         }
         messages::run();
+    }
+    // Known, so chatd's argument is not called bad, but the Chrome sign-in for Google Chat is
+    // not built yet. It ends the way a page that could not load ends.
+    if network == "googlechat" {
+        tracing::warn!("tinyclient-login: Google Chat sign-in is not built yet");
+        std::process::exit(LOAD_FAILED);
     }
     let site = match network {
         "slack" => SLACK,

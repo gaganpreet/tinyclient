@@ -117,7 +117,7 @@ pub(super) fn starts_thread(message: &Message, network: Network, kind: Conversat
     match network {
         Network::Slack => true,
         Network::Teams | Network::Discord => matches!(kind, ConversationKind::Channel | ConversationKind::Announcement),
-        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny => false,
+        Network::Telegram | Network::Signal | Network::Messages | Network::GoogleChat | Network::Tiny => false,
     }
 }
 
@@ -162,7 +162,7 @@ pub fn message_link(conversation: &protocol::Key, space: Option<&str>, message: 
             Some(format!("https://discord.com/channels/{place}/{channel}/{id}"))
         }
         Network::Slack => space.map(|team| format!("slack://channel?team={team}&id={channel}&message={id}")),
-        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::Tiny => None,
+        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::GoogleChat | Network::Tiny => None,
     }
 }
 

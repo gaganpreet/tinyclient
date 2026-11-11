@@ -114,6 +114,10 @@ impl SettingsWindow {
             if phone::active() && mine.is_empty() && !crate::gui::signin::welcome::on_phone(network) {
                 continue;
             }
+            // A network that is not available yet offers no sign-in here either.
+            if mine.is_empty() && !crate::gui::layout::AVAILABLE.contains(&network) {
+                continue;
+            }
             let mut group = card();
             if mine.is_empty() {
                 let waiting = signing_in == Some(network);

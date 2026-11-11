@@ -14,9 +14,10 @@ use gpui::{div, prelude::*, px, Context, Div, SharedString};
 use protocol::Network;
 
 /// Whether a phone can sign in to `network`. Signal and Messages link this device from the phone
-/// that holds the account, through a helper only the desktop app has.
+/// that holds the account, through a helper only the desktop app has. Google Chat signs in only
+/// through the desktop's browser helper.
 pub fn on_phone(network: Network) -> bool {
-    !matches!(network, Network::Signal | Network::Messages)
+    !matches!(network, Network::Signal | Network::Messages | Network::GoogleChat)
 }
 
 /// The networks a phone offers, in the desktop's fixed order.
@@ -32,7 +33,7 @@ fn line(network: Network) -> &'static str {
         Network::Telegram => "Your number and a code",
         Network::Teams => "Work, school or personal",
         Network::Tiny => "An invite, or your own",
-        Network::Signal | Network::Messages => "Link from tinyclient on a computer",
+        Network::Signal | Network::Messages | Network::GoogleChat => "Link from tinyclient on a computer",
     }
 }
 

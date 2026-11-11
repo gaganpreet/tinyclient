@@ -59,7 +59,8 @@ pub fn states(network: Network) -> &'static [Presence] {
         Network::Teams => &[Presence::Online, Presence::Idle, Presence::Busy, Presence::Dnd, Presence::Offline],
         Network::Slack => &[Presence::Online, Presence::Idle],
         // Signal shows no presence at all.
-        Network::Telegram | Network::Signal | Network::Messages | Network::Tiny => &[],
+        // Google Chat's presence is not set from here yet.
+        Network::Telegram | Network::Signal | Network::Messages | Network::GoogleChat | Network::Tiny => &[],
     }
 }
 

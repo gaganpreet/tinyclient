@@ -100,6 +100,9 @@ fn me_of(account: &AccountKey) -> &'static str {
         Network::Discord => discord::ME,
         Network::Signal => signal::ME,
         Network::Messages => "messages-me",
+        // CONTRACT: the demo seeds no Google Chat account yet. The integrator who seeds one
+        // gives it a `ME` of its own here.
+        Network::GoogleChat => "googlechat-me",
         Network::Tiny => tiny::ME,
     }
 }
@@ -237,6 +240,8 @@ fn link_of(account: &AccountKey, id: &str) -> String {
         Network::Discord => format!("discord://-/users/{id}"),
         // Signal opens a person only by their phone number or username, which are not ids.
         Network::Signal | Network::Messages | Network::Tiny => String::new(),
+        // CONTRACT: no Google Chat account is seeded, so no person needs a link yet.
+        Network::GoogleChat => String::new(),
     }
 }
 

@@ -55,9 +55,11 @@ pub fn rail_width() -> f32 {
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
 /// Networks in the order the rail and first launch list them.
-pub const NETWORK_ORDER: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
+/// A network not yet available comes after the available ones: the first-launch keys move over
+/// the first `AVAILABLE.len()` rows.
+pub const NETWORK_ORDER: [Network; 8] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::GoogleChat];
 /// The networks tinyclient signs in to today. The others are shown as coming later.
-pub const AVAILABLE: [Network; 7] = NETWORK_ORDER;
+pub const AVAILABLE: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
 
 /// Lets a strip of chrome move the window, as a title bar would. Windows does it all itself
 /// from the drag area: move, snap, double-click to maximize, the window menu. Elsewhere a press
@@ -581,6 +583,7 @@ impl Shell {
                 (_, _, Network::Signal) => "Link this computer from your phone; text for now".into(),
                 (_, _, Network::Messages) => "Pair from your Android phone. It has to stay online.".into(),
                 (_, _, Network::Tiny) => "A server you already run".into(),
+                (_, _, Network::GoogleChat) => "Spaces and direct messages".into(),
             };
             let failed = self.sign_in_failed.as_ref().filter(|(failed, _)| *failed == network);
             let action = match (available, waiting) {

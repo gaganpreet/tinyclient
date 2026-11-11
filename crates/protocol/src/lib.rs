@@ -88,18 +88,21 @@ pub enum Network {
     Signal,
     /// Android Messages: Google Messages on the phone, paired to this computer.
     Messages,
+    /// Google Chat in a personal or Workspace Google account, through its web client.
+    GoogleChat,
     /// A Tiny server the owner already runs. Optional, and separate from the others.
     Tiny,
 }
 
 impl Network {
-    pub const ALL: [Network; 7] = [
+    pub const ALL: [Network; 8] = [
         Network::Telegram,
         Network::Discord,
         Network::Slack,
         Network::Teams,
         Network::Signal,
         Network::Messages,
+        Network::GoogleChat,
         Network::Tiny,
     ];
 
@@ -112,7 +115,23 @@ impl Network {
             Network::Teams => "Teams",
             Network::Signal => "Signal",
             Network::Messages => "Messages",
+            Network::GoogleChat => "Google Chat",
             Network::Tiny => "Tiny server",
+        }
+    }
+
+    /// The one-word name used on the wire, as a helper argument and in an environment variable.
+    /// A label can hold a space ("Google Chat"), which a shell cannot set in a variable name.
+    pub fn word(self) -> &'static str {
+        match self {
+            Network::Telegram => "telegram",
+            Network::Discord => "discord",
+            Network::Slack => "slack",
+            Network::Teams => "teams",
+            Network::Signal => "signal",
+            Network::Messages => "messages",
+            Network::GoogleChat => "googlechat",
+            Network::Tiny => "tiny",
         }
     }
 }

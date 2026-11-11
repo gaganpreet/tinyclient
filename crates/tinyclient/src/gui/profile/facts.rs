@@ -404,6 +404,8 @@ pub fn place_word(network: Network, count: u32) -> &'static str {
         (Network::Teams, _) => "teams",
         (Network::Telegram, 1) => "group",
         (Network::Telegram, _) => "groups",
+        (Network::GoogleChat, 1) => "space",
+        (Network::GoogleChat, _) => "spaces",
         (Network::Signal | Network::Messages | Network::Tiny, 1) => "group",
         (Network::Signal | Network::Messages | Network::Tiny, _) => "groups",
     }
@@ -650,6 +652,8 @@ pub fn conversation_link(conversation: &Conversation, info: Option<&Conversation
         Network::Telegram | Network::Teams => told,
         // Signal opens a chat only by a phone number or username, which a row does not carry.
         Network::Signal | Network::Messages | Network::Tiny => None,
+        // CONTRACT: none until the adapter says how its conversation ids map to a web address.
+        Network::GoogleChat => None,
     }
 }
 
@@ -657,7 +661,7 @@ pub fn space_link(space: &protocol::Key) -> Option<String> {
     match space.network {
         Network::Discord => Some(format!("https://discord.com/channels/{}", space.id)),
         Network::Slack => Some(format!("slack://open?team={}", space.id)),
-        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::Tiny => None,
+        Network::Telegram | Network::Teams | Network::Signal | Network::Messages | Network::GoogleChat | Network::Tiny => None,
     }
 }
 

@@ -16,6 +16,7 @@
 //! message edited, deleted or reacted to only by the command the shell's request became.
 
 mod discord;
+pub(crate) mod googlechat;
 mod recovery;
 pub mod net;
 mod script;
@@ -1453,6 +1454,7 @@ pub fn supported(network: Network) -> bool {
         Network::Telegram => telegram::supported(),
         Network::Signal => signal::supported(),
         Network::Messages => messages::supported(),
+        Network::GoogleChat => googlechat::supported(),
         Network::Tiny => tiny::supported(),
     }
 }
@@ -1472,6 +1474,7 @@ pub fn accounts(network: Network, session: &str) -> Result<Vec<Signed>, String> 
         Network::Teams => teams::accounts(session)?,
         Network::Signal => signal::accounts(session)?,
         Network::Messages => messages::accounts(session)?,
+        Network::GoogleChat => googlechat::accounts(session)?,
         Network::Tiny => tiny::accounts(session)?,
     };
     match found.iter().find(|signed| !safe(&signed.account)) {
@@ -1490,6 +1493,7 @@ pub fn without(network: Network, session: &str, account: &str) -> Option<String>
         Network::Teams => teams::without(session, account),
         Network::Signal => signal::without(session, account),
         Network::Messages => messages::without(session, account),
+        Network::GoogleChat => googlechat::without(session, account),
         Network::Tiny => tiny::without(session, account),
     }
 }
@@ -1515,6 +1519,7 @@ pub fn start(account: AccountKey, session: &str, hub: Arc<Hub>) -> Result<Adapte
         Network::Teams => teams::start(ctx.clone(), session, inbox),
         Network::Signal => signal::start(ctx.clone(), session, inbox),
         Network::Messages => messages::start(ctx.clone(), session, inbox),
+        Network::GoogleChat => googlechat::start(ctx.clone(), session, inbox),
         Network::Tiny => tiny::start(ctx.clone(), session, inbox),
     };
     if let Err(why) = started {

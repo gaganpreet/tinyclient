@@ -720,6 +720,8 @@ fn uploads_to(network: Network, url: &str) -> bool {
         // Encrypted before it leaves, by the adapter: nothing goes through this helper.
         Network::Signal => &[],
         Network::Messages => &[],
+        // Uploads are not built yet.
+        Network::GoogleChat => &[],
         // Handled above, before the https check, so a loopback server can take a file.
         Network::Tiny => return false,
     };

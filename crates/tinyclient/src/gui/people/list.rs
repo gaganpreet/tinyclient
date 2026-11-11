@@ -827,6 +827,7 @@ impl PeopleList {
                 Network::Teams => "Teams",
                 Network::Signal => "Signal contacts",
                 Network::Messages => "Messages",
+                Network::GoogleChat => "Google Chat",
                 Network::Tiny => "Tiny server",
             };
             let shell = self.shell.clone();

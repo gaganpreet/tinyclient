@@ -1702,7 +1702,7 @@ impl Chat {
             return error(ErrorCode::SignIn, "sign-in is off while TINYCLIENT_DIR is set");
         }
         let session = match web {
-            Some(web) => match login::web::sign_in(&*web, &network.label().to_lowercase()) {
+            Some(web) => match login::web::sign_in(&*web, network.word()) {
                 Ok(session) => session,
                 Err(code) => return sign_in_ended(network, Some(code)),
             },
@@ -1728,7 +1728,7 @@ impl Chat {
         let helper = login_path().and_then(|path| {
             let mut helper = std::process::Command::new(path);
             protocol::log_policy::share_session(&mut helper);
-            protocol::launch::no_console(&mut helper).arg(network.label().to_lowercase());
+            protocol::launch::no_console(&mut helper).arg(network.word());
             if let Some((x, y)) = at {
                 helper.args(["--at", &format!("{x},{y}")]);
             }
@@ -1751,6 +1751,7 @@ impl Chat {
             Network::Telegram => adapters::telegram::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Signal => adapters::signal::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Messages => adapters::messages::signin::step(&self.hub, input, Box::new(adopt)),
+            Network::GoogleChat => adapters::googlechat::signin::step(&self.hub, input, Box::new(adopt)),
             Network::Tiny => adapters::tiny::signin::step(&self.hub, input, Box::new(adopt)),
             _ => Err(format!("{} signs in in its own window.", network.label())),
         };
@@ -2326,6 +2327,7 @@ impl Chat {
                     Network::Telegram => adapters::telegram::signin::cancel(),
                     Network::Signal => adapters::signal::signin::cancel(),
                     Network::Messages => adapters::messages::signin::cancel(),
+                    Network::GoogleChat => adapters::googlechat::signin::cancel(),
                     Network::Tiny => adapters::tiny::signin::cancel(),
                     _ => {}
                 }

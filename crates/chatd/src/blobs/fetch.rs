@@ -65,6 +65,8 @@ impl Hosts {
             Network::Signal => (&[], &[]),
             // Media is encrypted for the phone. The adapter fetches it itself, later.
             Network::Messages => (&[], &[]),
+            // None until our own capture shows which hosts serve avatars and attachments.
+            Network::GoogleChat => (&[], &[]),
             // Already returned above, before the local-host shortcut. Kept so the match is complete.
             Network::Tiny => (&[], &[]),
         };
