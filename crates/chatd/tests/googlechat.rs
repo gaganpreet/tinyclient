@@ -1077,6 +1077,23 @@ fn a_challenge_on_reconnect_stops_every_call_from_both_threads() {
 }
 
 #[test]
+fn unread_conversations_are_warmed_once_however_often_the_first_connect_is_tried() {
+    let fake = Fake::start();
+    // The first two connects fail at the live channel, after the page and its listing.
+    fake.refuse_choose_server(2);
+    let world = World::on(fake, Some(fake::session_json(agent())), &[]);
+    world.ready();
+    world.settled(Duration::from_secs(3));
+    assert_eq!(world.fake.bootstraps().len(), 3, "three connects");
+    // The direct message with Ada and Orchard are the unread ones (the fixture's counts 1 and 2).
+    for unread in [DM_ADA, ORCHARD] {
+        let pages = world.fake.rpc("list_topics").into_iter().filter(|call| call.conversation().as_deref() == Some(unread)).count();
+        assert_eq!(pages, 1, "{unread} was warmed {pages} times");
+    }
+    assert_eq!(world.fake.rpc("list_topics").len(), 2, "a conversation that is not unread was warmed");
+}
+
+#[test]
 fn a_429_is_waited_out_once_and_a_second_is_given_up() {
     let world = World::start();
     world.ready();

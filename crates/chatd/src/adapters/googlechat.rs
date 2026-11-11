@@ -69,6 +69,7 @@ use protocol::{Capabilities, Link, Message};
 use schema::{ArrayView, ConversationRef, Event, EventKind, Source};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use sync::Cursor;
@@ -149,6 +150,7 @@ pub fn start(ctx: Context, session: &str, inbox: Receiver<Command>) -> Result<()
         watches: WatchIds::default(),
         held: Mutex::default(),
         closed: Mutex::default(),
+        warmed: AtomicBool::new(false),
     });
     // Every wait inside a call (a 429's, the channel's retry) ends when the adapter stops.
     live.api.set_halt(Arc::new(live.ctx.clone()));
@@ -178,6 +180,8 @@ struct Live {
     /// from then on no call goes to Google from either thread (rules 8 and 9) until a connect
     /// works again.
     closed: Mutex<Option<Closed>>,
+    /// The unread conversations were warmed: once per adapter run, never on a reconnect (rule 6).
+    warmed: AtomicBool,
 }
 
 /// Why no call goes to Google.
@@ -269,6 +273,18 @@ impl Live {
         held.user_revision = held.user_revision.max(listed.user_revision);
     }
 
+    /// Asks the command thread for the newest page of up to [`WARM_MOST`] unread conversations,
+    /// the first time this adapter run connects. A reconnect warms nothing: the stream and the
+    /// repair carry what changed.
+    fn warm(&self, unread: &[String]) {
+        if self.warmed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        for id in unread.iter().take(WARM_MOST) {
+            let _ = self.ctx.commands.send(Command::Warm(id.clone()));
+        }
+    }
+
     // The socket thread.
 
     /// One connection: bootstrap, the listing from the page, the live channel, then events until
@@ -286,9 +302,7 @@ impl Live {
         ctx.capabilities(Capabilities { max_file_bytes: 0, ..Capabilities::default() });
         match sync::listing(&self.api, ctx, boot.world.as_deref()) {
             Ok(listed) => {
-                for id in listed.unread.iter().take(WARM_MOST) {
-                    let _ = ctx.commands.send(Command::Warm(id.clone()));
-                }
+                self.warm(&listed.unread);
                 self.take_listing(listed);
             }
             Err(err) => return self.failure(err),
@@ -846,6 +860,40 @@ mod tests {
         assert_eq!(accounts(&rest).unwrap().len(), 1);
         assert_eq!(without(&rest, "1000000002"), None);
         assert!(accounts("{}").is_err());
+    }
+
+    /// A `Live` for Ada Example on an address nothing answers, its adapter (dropping it stops the
+    /// run) and its command inbox.
+    fn live() -> (crate::adapters::Adapter, Live, Receiver<Command>) {
+        let hub = Arc::new(crate::hub::Hub::new(crate::store::Store::open(std::path::Path::new(":memory:")).unwrap()));
+        let account = protocol::AccountKey { network: protocol::Network::GoogleChat, account: "1000000001".into() };
+        let (adapter, ctx, inbox) = crate::adapters::local(account, hub);
+        let saved = session::parse(SESSION).unwrap();
+        let live = Live {
+            api: Api::new(&saved.accounts[0], "http://127.0.0.1:9"),
+            name: NAME.to_owned(),
+            ctx,
+            watches: WatchIds::default(),
+            held: Mutex::default(),
+            closed: Mutex::default(),
+            warmed: AtomicBool::new(false),
+        };
+        (adapter, live, inbox)
+    }
+
+    #[test]
+    fn unread_conversations_are_warmed_at_the_first_connect_only() {
+        let (_adapter, live, inbox) = live();
+        let unread: Vec<String> = (1..=7).map(|n| format!("s.AAAAfake0{n}")).collect();
+        live.warm(&unread);
+        // Two reconnects of the same run.
+        live.warm(&unread);
+        live.warm(&unread[..2]);
+        let warmed: Vec<String> = inbox.try_iter().filter_map(|command| match command {
+            Command::Warm(id) => Some(id),
+            _ => None,
+        }).collect();
+        assert_eq!(warmed, unread[..WARM_MOST]);
     }
 
     #[test]
