@@ -32,6 +32,9 @@
 //!   with replies, and people who are Busy, presenting or out of office.
 //! - Signal (connected): a linked device's flat chat list: direct chats and two groups, with
 //!   replies, a mention, reactions and an edited message, and no presence and no calls.
+//! - Google Chat (connected) as Ada Example: a flat space "Fernhill Collective", a threaded
+//!   space "Garden Plans" whose two threads show in the space as the adapter shows them, and a
+//!   direct message with Sam Example with 2 unread. Text only (`googlechat`).
 //! - Tiny server (connected): "Night Shift", with an icon, roles in colour, categories of
 //!   voice channels and people seated in calls in every state (`tiny`). The server answers its
 //!   Tiny requests from the demo, since there is no HTTP server behind it.
@@ -63,6 +66,7 @@
 
 mod adapter;
 mod discord;
+mod googlechat;
 mod live;
 mod photos;
 mod png;
@@ -100,9 +104,7 @@ fn me_of(account: &AccountKey) -> &'static str {
         Network::Discord => discord::ME,
         Network::Signal => signal::ME,
         Network::Messages => "messages-me",
-        // CONTRACT: the demo seeds no Google Chat account yet. The integrator who seeds one
-        // gives it a `ME` of its own here.
-        Network::GoogleChat => "googlechat-me",
+        Network::GoogleChat => googlechat::ME,
         Network::Tiny => tiny::ME,
     }
 }
@@ -240,7 +242,7 @@ fn link_of(account: &AccountKey, id: &str) -> String {
         Network::Discord => format!("discord://-/users/{id}"),
         // Signal opens a person only by their phone number or username, which are not ids.
         Network::Signal | Network::Messages | Network::Tiny => String::new(),
-        // CONTRACT: no Google Chat account is seeded, so no person needs a link yet.
+        // The adapter gives no link to a Google Chat person.
         Network::GoogleChat => String::new(),
     }
 }
@@ -516,7 +518,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
         occupants: Vec::new(),
     };
     // Whatever an earlier run seeded goes first, files included, so ids never collide.
-    for account in [discord::account(), slack::harbor(), slack::fernhill(), telegram::account(), teams::account(), signal::account(), tiny::account()] {
+    for account in [discord::account(), slack::harbor(), slack::fernhill(), telegram::account(), teams::account(), signal::account(), tiny::account(), googlechat::account()] {
         seeder.store.forget(&account)?;
         let _ = std::fs::remove_dir_all(crate::blobs::dir_under(&media, &account));
     }
@@ -530,6 +532,8 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
     // Last, so every id the others drew is what it was before Signal was in the demo.
     me.push((signal::account(), signal::seed(&mut seeder)?));
     me.push((tiny::account(), tiny::seed(&mut seeder)?));
+    // After Signal and Tiny, for the same reason.
+    me.push((googlechat::account(), googlechat::seed(&mut seeder)?));
 
     let fernhill = match (mode.expired, mode.reconnecting) {
         (true, _) => (Link::Expired, "Slack ended this session. Sign in again to send and receive."),
@@ -546,6 +550,7 @@ pub fn seed(store: &mut Store, dir: &Path, mode: Mode) -> Fallible<()> {
             (teams::account(), Link::Connected, ""),
             (signal::account(), Link::Connected, ""),
             (tiny::account(), Link::Connected, ""),
+            (googlechat::account(), Link::Connected, ""),
         ],
         me,
         presence: seeder.presence,

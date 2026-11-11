@@ -98,8 +98,8 @@ impl Demo {
             Network::Discord => format!("500000000000000{number}"),
             // A Signal chat with a person is named by the person.
             Network::Signal | Network::Messages | Network::Tiny => person_id.to_owned(),
-            // CONTRACT: no Google Chat account is seeded yet; its seed decides this id.
-            Network::GoogleChat => person_id.to_owned(),
+            // A Google Chat direct message is `d.` and an id; the seed's is the person's.
+            Network::GoogleChat => format!("d.{person_id}"),
         }
     }
 
@@ -333,7 +333,7 @@ impl Demo {
             }
             // Signal tells a linked device nothing more about a person.
             Network::Signal | Network::Messages | Network::Tiny => {}
-            // CONTRACT: no Google Chat account is seeded yet, so its profiles say nothing more.
+            // The Google Chat adapter reads nothing more about a person yet.
             Network::GoogleChat => {}
         }
         about
@@ -621,8 +621,7 @@ impl Demo {
             Network::Signal => crate::adapters::signal::reaction_rules(),
             Network::Messages => crate::adapters::messages::reaction_rules(),
             Network::Tiny => crate::adapters::messages::reaction_rules(),
-            // CONTRACT: no Google Chat account is seeded yet. Its seed uses the adapter's rules
-            // once they exist.
+            // The Google Chat adapter sends no reactions yet, so it has no rules of its own.
             Network::GoogleChat => ReactionRules::default(),
         }
     }

@@ -1211,6 +1211,27 @@ fn a_workspace_keeps_its_direct_conversations_in_its_own_tree() {
 }
 
 #[test]
+fn the_demo_google_chat_account_has_a_flat_space_a_threaded_space_and_a_direct_message_with_two_unread() {
+    let chatd = Daemon::demo(&[]);
+    let space = Key { network: Network::GoogleChat, account: "1000000001".to_owned(), id: "1000000001".to_owned() };
+    let tree = chatd.ask(Request::Tree { space: space.clone(), offset: 0, limit: 50, peek: true });
+    let Response::Tree { groups, conversations, .. } = tree else { panic!("not a tree: {tree:?}") };
+    let rows: Vec<(&str, ConversationKind, u32)> = conversations.iter().map(|row| (row.title.as_str(), row.kind, row.unread)).collect();
+    assert_eq!(rows, [
+        ("Garden Plans", ConversationKind::Channel, 0),
+        ("Fernhill Collective", ConversationKind::Channel, 0),
+        ("Sam Example", ConversationKind::Direct, 2),
+    ]);
+    assert!(conversations.iter().all(|row| row.space_title == "Google Chat"), "{conversations:?}");
+    assert!(groups.iter().any(|group| group.kind == GroupKind::Directs));
+    // The threaded space shows both threads' messages in the space itself, as the adapter does.
+    let garden = Key { id: "s.AAAAfake02".to_owned(), ..space.clone() };
+    let Response::Messages { messages, .. } = chatd.ask(Request::Messages { conversation: garden, page: Page::default(), limit: 50 }) else { panic!("no messages") };
+    assert_eq!(messages.len(), 5);
+    assert!(messages.first().is_some_and(|message| message.text == "Where should the raised beds go?"));
+}
+
+#[test]
 fn what_was_shared_in_a_conversation_is_listed_by_kind_newest_first() {
     let chatd = Daemon::demo(&[]);
     let shared = |kind, before: Option<String>, limit| {
