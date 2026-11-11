@@ -172,12 +172,15 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
     let text = text.trim();
-    // Checked before decoding, so an oversized text costs nothing: 4 characters are 3 bytes.
+    // Checked before decoding, so an oversized text costs nothing: 4 characters are 3 bytes, and
+    // the last 2 or 3 of an unpadded text are 1 or 2 more. This bounds what is allocated; the
+    // exact length is checked after.
     if text.len() / 4 * 3 > MAX_ENVELOPE {
         return None;
     }
     // The capture shows padded text; unpadded is taken too, since it means the same bytes.
-    STANDARD.decode(text).or_else(|_| STANDARD_NO_PAD.decode(text)).ok()
+    let bytes = STANDARD.decode(text).or_else(|_| STANDARD_NO_PAD.decode(text)).ok()?;
+    (bytes.len() <= MAX_ENVELOPE).then_some(bytes)
 }
 
 /// The value of field `f`, if the message has it.
@@ -372,6 +375,52 @@ mod tests {
         assert_eq!(from_base64(&large), None);
         let fits = "A".repeat(MAX_ENVELOPE / 3 * 4);
         assert_eq!(from_base64(&fits).map(|b| b.len()), Some(MAX_ENVELOPE / 3 * 3));
+        // Unpadded, the last characters carry one or two bytes more than the whole groups. At
+        // exactly the limit it is taken; one byte over is not.
+        use base64::Engine;
+        let at = base64::engine::general_purpose::STANDARD_NO_PAD.encode(vec![0u8; MAX_ENVELOPE]);
+        assert_eq!(from_base64(&at).map(|b| b.len()), Some(MAX_ENVELOPE));
+        let over = base64::engine::general_purpose::STANDARD_NO_PAD.encode(vec![0u8; MAX_ENVELOPE + 1]);
+        assert!(over.len() / 4 * 3 <= MAX_ENVELOPE, "the cheap check alone lets it through");
+        assert_eq!(from_base64(&over), None);
+        let padded = base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_ENVELOPE + 1]);
+        assert_eq!(from_base64(&padded), None);
+    }
+
+    #[test]
+    fn a_varint_at_the_edges_of_its_ten_bytes() {
+        // u64::MAX is ten bytes, the last one 1; a tenth byte of 0 is a long zero, which is
+        // allowed; nine bytes all with the continuation bit are cut short.
+        let mut max = vec![0x08];
+        max.extend([0xff; 9]);
+        max.push(0x01);
+        assert_eq!(get(&max, 1), Some(Value::Varint(u64::MAX)));
+        let mut long_zero = vec![0x08];
+        long_zero.extend([0x80; 9]);
+        long_zero.push(0x00);
+        assert_eq!(get(&long_zero, 1), Some(Value::Varint(0)));
+        let mut cut = vec![0x08];
+        cut.extend([0x80; 9]);
+        assert_eq!(get(&cut, 1), None);
+        // A tag whose field number is past 2^29 - 1 is refused, not wrapped into a small one.
+        let mut big_field = Writer::new();
+        big_field.raw_varint((MAX_FIELD + 1) << 3);
+        big_field.raw_varint(5);
+        assert_eq!(Fields::new(&big_field.finish()).next(), None);
+        let mut top_field = Writer::new();
+        top_field.raw_varint(MAX_FIELD << 3);
+        top_field.raw_varint(5);
+        assert_eq!(get(&top_field.finish(), MAX_FIELD as u32), Some(Value::Varint(5)));
+    }
+
+    #[test]
+    fn a_length_one_past_the_end_or_a_fixed_field_cut_short_gives_none() {
+        // Field 1 claims 4 bytes and has 3; field 2 is fixed64 with 7; field 3 fixed32 with 3.
+        assert_eq!(get(&[0x0a, 4, 1, 2, 3], 1), None);
+        assert_eq!(get(&[0x11, 0, 0, 0, 0, 0, 0, 0], 2), None);
+        assert_eq!(get(&[0x1d, 0, 0, 0], 3), None);
+        // The same lengths, whole, read.
+        assert_eq!(get(&[0x0a, 3, 1, 2, 3], 1), Some(Value::Bytes(&[1, 2, 3][..])));
     }
 
     /// A small xorshift generator, so the random inputs are the same on every run.

@@ -20,6 +20,13 @@ use std::borrow::Cow;
 /// One encoded message, from either source. Field numbers are the specification's. `int` reads a
 /// number or a decimal string, and `flag` a bool or 1/0, since the positional form writes them
 /// either way (live findings V4).
+///
+/// A field reads the same through `ArrayView` and `WireView`: an int is an int, its digits are its
+/// string, only 1 is a true flag, and an absent or unreadable field is `None`, empty or false.
+/// Two differences come from protobuf itself, which writes a string and a message the same way:
+/// `WireView::msg` of a string field gives a view of its bytes, and `WireView::str` of a message
+/// field gives its bytes as text. The readers only ask each field for its own type, so neither
+/// shows. Neither view panics or allocates more than its input holds, whatever the input.
 pub trait Source<'a> {
     fn int(&self, f: u32) -> Option<i64>;
     fn str(&self, f: u32) -> Option<Cow<'a, str>>;
@@ -33,8 +40,12 @@ pub trait Source<'a> {
 pub struct ArrayView<'a>(pub &'a Value);
 
 impl<'a> Source<'a> for ArrayView<'a> {
+    /// `true` and `false` read as 1 and 0, as a bool on the wire is a varint and reads so there.
     fn int(&self, f: u32) -> Option<i64> {
-        arrays::field(self.0, f).and_then(arrays::int)
+        match arrays::field(self.0, f)? {
+            Value::Bool(b) => Some(i64::from(*b)),
+            v => arrays::int(v),
+        }
     }
 
     /// A number where a string is expected is read as its digits: ids are strings, but the
@@ -78,10 +89,12 @@ impl<'a> Source<'a> for WireView<'a> {
     }
 
     /// Text that is not UTF-8 is repaired with U+FFFD rather than dropped, so a message with a
-    /// broken character still shows.
+    /// broken character still shows. A varint is read as its digits, as `ArrayView` reads a
+    /// number, so a field reads the same from either source.
     fn str(&self, f: u32) -> Option<Cow<'a, str>> {
         match wire::get(self.0, f)? {
             wire::Value::Bytes(b) => Some(String::from_utf8_lossy(b)),
+            wire::Value::Varint(v) => Some(Cow::Owned((v as i64).to_string())),
             _ => None,
         }
     }
@@ -102,8 +115,10 @@ impl<'a> Source<'a> for WireView<'a> {
             .collect()
     }
 
+    /// Only 1 is true, as for `ArrayView`: a field that holds 2 is not a bool, whatever protobuf
+    /// would make of it, and a flag reads the same from either source.
     fn flag(&self, f: u32) -> bool {
-        matches!(wire::get(self.0, f), Some(wire::Value::Varint(v)) if v != 0)
+        matches!(wire::get(self.0, f), Some(wire::Value::Varint(1)))
     }
 }
 
@@ -663,7 +678,8 @@ fn capabilities() -> Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Trace {
     Read,
-    Write,
+    /// The id, chosen by the caller so a test can fix it.
+    Write(u64),
 }
 
 /// The request header `[trace, 3, 1, locale, capabilities]` (LF V3). Field 3 is 1, not the
@@ -674,7 +690,7 @@ fn header(locale: &str, trace: Trace) -> impl FnOnce(&mut Body) + '_ {
         match trace {
             Trace::Read => h.int(1, 0),
             // 20 digits is above i64, so the id is written as text, not through `long`.
-            Trace::Write => h.raw(1, Value::String(trace_id().to_string())),
+            Trace::Write(id) => h.raw(1, Value::String(id.to_string())),
         }
         h.int(2, CLIENT_WEB);
         h.int(3, 1);
@@ -779,6 +795,10 @@ pub fn list_topics(locale: &str, query: &TopicsQuery) -> String {
 /// permanently), 7 our id (`new_message_id`), 8 true, 9 `[1]` (annotations authoritative), and
 /// a header with a trace id. Field 4, the old client id, is not sent: the browser does not.
 pub fn create_topic(locale: &str, conversation: &ConversationRef, id: &str, text: &str) -> String {
+    create_topic_traced(locale, conversation, id, text, trace_id())
+}
+
+fn create_topic_traced(locale: &str, conversation: &ConversationRef, id: &str, text: &str, trace: u64) -> String {
     let mut body = Body::new();
     body.str(2, text);
     body.msg(5, |c| conversation.write(c));
@@ -786,17 +806,21 @@ pub fn create_topic(locale: &str, conversation: &ConversationRef, id: &str, text
     body.str(7, id);
     body.bool(8, true);
     body.msg(9, |options| options.bool(1, true));
-    body.msg(100, header(locale, Trace::Write));
+    body.msg(100, header(locale, Trace::Write(trace)));
     body.finish()
 }
 
 /// `mark_group_readstate` (LF V13b): 1 conversation, 2 the time read up to in µs, and a header
 /// with a trace id.
 pub fn mark_group_readstate(locale: &str, conversation: &ConversationRef, micros: i64) -> String {
+    mark_group_readstate_traced(locale, conversation, micros, trace_id())
+}
+
+fn mark_group_readstate_traced(locale: &str, conversation: &ConversationRef, micros: i64, trace: u64) -> String {
     let mut body = Body::new();
     body.msg(1, |c| conversation.write(c));
     body.long(2, micros);
-    body.msg(100, header(locale, Trace::Write));
+    body.msg(100, header(locale, Trace::Write(trace)));
     body.finish()
 }
 
@@ -1052,7 +1076,7 @@ mod tests {
         assert_eq!(s.int(1), Some(7));
         assert_eq!(s.int(2), Some(T0));
         assert_eq!(s.str(3).as_deref(), Some("text"));
-        assert_eq!(s.str(1), None);
+        assert_eq!(s.str(1).as_deref(), Some("7"));
         assert_eq!(s.msg(4).and_then(|m| m.msg(1)).and_then(|m| m.str(1)).as_deref(), Some(SPACE));
         assert_eq!(s.msgs(5).iter().map(|m| m.int(1)).collect::<Vec<_>>(), [Some(1), Some(2)]);
         assert!(s.flag(6));
@@ -1515,5 +1539,213 @@ mod tests {
             let _ = Thread::read(&ArrayView(&v));
             let _ = Event::split(&ArrayView(&v));
         }
+    }
+
+    /// The header's capability array as live findings V3 lists it, written out by hand, ten
+    /// entries a line: 2 at 5, 6, 8-11, 16-29, 32, 33, 36-38, 43-46, 48, 51, 53-56, 58, 60-70,
+    /// 72, 73, 75, 76 and 78.
+    const CAPS: &str = concat!(
+        "[null,null,null,null,2,2,null,2,2,2,",
+        "2,null,null,null,null,2,2,2,2,2,",
+        "2,2,2,2,2,2,2,2,2,null,",
+        "null,2,2,null,null,2,2,2,null,null,",
+        "null,null,2,2,2,2,null,2,null,null,",
+        "2,null,2,2,2,2,null,2,null,2,",
+        "2,2,2,2,2,2,2,2,2,2,",
+        "null,2,2,null,2,2,null,2]"
+    );
+
+    fn nulls(n: usize) -> String {
+        "null,".repeat(n)
+    }
+
+    #[test]
+    fn the_request_header_is_the_captured_one_to_the_byte() {
+        let mut body = Body::new();
+        body.msg(1, header("en", Trace::Read));
+        assert_eq!(body.finish(), format!("[[0,3,1,\"en\",{CAPS}]]"));
+        let mut body = Body::new();
+        body.msg(1, header("en-GB", Trace::Write(1_000_000_000_000_000_001)));
+        assert_eq!(body.finish(), format!("[[\"1000000000000000001\",3,1,\"en-GB\",{CAPS}]]"));
+    }
+
+    #[test]
+    fn list_topics_is_the_captured_body_to_the_byte() {
+        // Fields 2, 4.5, 5-10 in place, 11-99 empty, the header at 100 (LF V13a, V3).
+        let c = space();
+        let query = TopicsQuery { conversation: &c, anchor: Some(T0 - 9), user_revision: Some(T0 - 1), conversation_revision: Some(T0 - 2) };
+        let expected = format!(
+            "[null,32,null,[null,null,null,null,[\"1762799999999991\"]],[3,1,4],1000,20,[[\"AAAAfake01\"]],\
+             [\"1762799999999999\"],[\"1762799999999998\"],{}[0,3,1,\"en\",{CAPS}]]",
+            nulls(89)
+        );
+        assert_eq!(list_topics("en", &query), expected);
+
+        let d = ConversationRef::Dm(DM.to_owned());
+        let query = TopicsQuery { conversation: &d, anchor: None, user_revision: None, conversation_revision: None };
+        let expected =
+            format!("[null,40,null,null,[3,4],1000,20,[null,null,[\"BBBBfake02\"]],{}[0,3,1,\"en\",{CAPS}]]", nulls(91));
+        assert_eq!(list_topics("en", &query), expected);
+    }
+
+    #[test]
+    fn create_topic_is_the_captured_body_to_the_byte() {
+        // 2 text, 5 space, 6 [1], 7 our id, 8 1, 9 [1], no 4, the header with a trace id (LF V16).
+        let text = create_topic_traced("en", &space(), "AAAAfake0z1", "Hello from Fernhill Collective", 1_000_000_000_000_000_001);
+        let expected = format!(
+            "[null,\"Hello from Fernhill Collective\",null,null,[[\"AAAAfake01\"]],[1],\"AAAAfake0z1\",1,[1],\
+             {}[\"1000000000000000001\",3,1,\"en\",{CAPS}]]",
+            nulls(90)
+        );
+        assert_eq!(text, expected);
+        // Text is escaped as JSON does it: quotes, backslashes and control characters, not the
+        // rest of Unicode.
+        let text = create_topic_traced("en", &space(), "AAAAfake0z2", "Ada said \"hi\"\n\\ é 👋\u{1}", 1);
+        assert!(text.starts_with("[null,\"Ada said \\\"hi\\\"\\n\\\\ é 👋\\u0001\",null,null,"), "{text}");
+    }
+
+    #[test]
+    fn mark_group_readstate_is_the_captured_body_to_the_byte() {
+        // 1 conversation, 2 the time as a decimal string, the header at 100 (LF V13b).
+        let dm = ConversationRef::Dm(DM.to_owned());
+        let text = mark_group_readstate_traced("en", &dm, T0, 12_345_678_901_234_567_890);
+        let expected = format!(
+            "[[null,null,[\"BBBBfake02\"]],\"1762800000000000\",{}[\"12345678901234567890\",3,1,\"en\",{CAPS}]]",
+            nulls(97)
+        );
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn paginated_world_is_the_captured_body_to_the_byte() {
+        // The header at 1, one section (1 page size, 4 filter, 7 = 2, 13 = 1), 4 the include
+        // flags, 9 = 0 and 10 = [1] (LF V12).
+        let filter = json!([1, 2]);
+        let expected = format!(
+            "[[0,3,1,\"en\",{CAPS}],[[30,null,null,[1,2],null,null,2,null,null,null,null,null,1]],null,\
+             [4,2,5,6,7,3,8],null,null,null,null,0,[1]]"
+        );
+        assert_eq!(paginated_world("en", 30, Some(&filter), None), expected);
+    }
+
+    #[test]
+    fn the_public_writers_send_a_fresh_trace_id_on_each_write() {
+        let one = fields(&create_topic("en", &space(), "AAAAfake0z3", "x"));
+        let two = fields(&create_topic("en", &space(), "AAAAfake0z3", "x"));
+        let trace = |b: &Value| arrays::field(arrays::field(b, 100).unwrap(), 1).cloned();
+        assert_ne!(trace(&one), trace(&two));
+        let marked = fields(&mark_group_readstate("en", &space(), T0));
+        assert!(trace(&marked).unwrap().as_str().is_some_and(|t| (19..=20).contains(&t.len())));
+    }
+
+    #[test]
+    fn both_views_read_every_field_the_same() {
+        // One message, written once as positional JSON and once as protobuf. Bools are written
+        // the two ways JSON has (1 and 0 at 6-7, true and false at 9 and 12).
+        let array = json!(["dfe.x", 7, T0.to_string(), "Ada Example", [[SPACE]], [[1], [2]], 1, 0, 2, true, -5, null, false, "12a"]);
+        let mut w = wire::Writer::new();
+        w.varint(1, 7);
+        w.int64(2, T0);
+        w.string(3, "Ada Example");
+        w.message(4, |m| m.message(1, |s| s.string(1, SPACE)));
+        w.message(5, |m| m.varint(1, 1));
+        w.message(5, |m| m.varint(1, 2));
+        w.bool(6, true);
+        w.bool(7, false);
+        w.varint(8, 2);
+        w.bool(9, true);
+        w.int64(10, -5);
+        w.bool(12, false);
+        w.string(13, "12a");
+        let bytes = w.finish();
+        let (a, b) = (ArrayView(&array), WireView(&bytes));
+        for f in 0..=15 {
+            assert_eq!(a.int(f), b.int(f), "int {f}");
+            assert_eq!(a.flag(f), b.flag(f), "flag {f}");
+        }
+        // str of a JSON bool is not asked for; the 1/0 form reads as its digits both ways.
+        for f in [0, 1, 2, 3, 6, 7, 8, 10, 11, 13, 14] {
+            assert_eq!(a.str(f), b.str(f), "str {f}");
+        }
+        for f in [0, 4, 5, 11, 14] {
+            assert_eq!(a.msg(f).is_some(), b.msg(f).is_some(), "msg {f}");
+            assert_eq!(a.msgs(f).len(), b.msgs(f).len(), "msgs {f}");
+        }
+        assert_eq!((a.int(9), a.int(12)), (Some(1), Some(0)));
+        assert_eq!((a.flag(6), a.flag(8), a.flag(9)), (true, false, true));
+        assert_eq!(a.int(10), Some(-5));
+        assert_eq!(a.str(10).as_deref(), Some("-5"));
+        assert_eq!(a.msgs(5).iter().map(|m| m.int(1)).collect::<Vec<_>>(), b.msgs(5).iter().map(|m| m.int(1)).collect::<Vec<_>>());
+        assert_eq!(a.msg(4).and_then(|m| m.msg(1)).and_then(|m| m.str(1)), b.msg(4).and_then(|m| m.msg(1)).and_then(|m| m.str(1)));
+    }
+
+    #[test]
+    fn negative_and_huge_numbers_are_clamped_or_dropped() {
+        // An annotation with negative offsets, a read state with a negative count, times of 0
+        // and below, and ints past 64 bits.
+        let a = Annotation::read(&ArrayView(&json!([8, -4, "-9223372036854775808", null, null, null, null, [1]])));
+        assert_eq!((a.start, a.length), (0, 0));
+        let a = Annotation::read(&ArrayView(&json!([8, "9223372036854775807", 1e300, null, null, null, null, ["99999999999999999999"]])));
+        assert_eq!((a.start, a.length, a.format), (i64::MAX, 0, None));
+        let r = ReadState::read(&ArrayView(&json!([null, "0", null, -3, 2, null, null, null, "-1"])));
+        assert_eq!((r.last_read, r.unread, r.starred, r.hidden_at), (None, 0, false, None));
+        let mut w = wire::Writer::new();
+        w.int64(2, -1);
+        w.int64(3, -1);
+        let bytes = w.finish();
+        let a = Annotation::read(&WireView(&bytes));
+        assert_eq!((a.start, a.length), (0, 0));
+        assert_eq!(Revision::read(&ArrayView(&json!([1e30]))), None);
+    }
+
+    #[test]
+    fn deep_nesting_is_walked_without_recursion_or_panic() {
+        // Protobuf: ten thousand messages, each the next one's field 1. The views only go as deep
+        // as a reader asks, so walking it all is a loop, and reading it as a message is not deep.
+        let mut bytes = Vec::new();
+        for _ in 0..10_000 {
+            let mut w = wire::Writer::new();
+            w.bytes(1, &bytes);
+            bytes = w.finish();
+        }
+        let mut view = WireView(&bytes);
+        let mut depth = 0;
+        while let Some(inner) = view.msg(1) {
+            view = inner;
+            depth += 1;
+        }
+        assert_eq!(depth, 10_000);
+        assert_eq!(Message::read(&WireView(&bytes)), None);
+        assert!(Event::split(&WireView(&bytes)).is_empty());
+        // JSON: the parser refuses what it cannot build without deep recursion, and reads what
+        // it can.
+        let text = format!("{}{}", "[".repeat(100), "]".repeat(100));
+        let v = arrays::parse(&text, arrays::REPLY).unwrap();
+        let mut view = ArrayView(&v);
+        let mut depth = 0;
+        while let Some(inner) = view.msg(1) {
+            view = inner;
+            depth += 1;
+        }
+        assert_eq!(depth, 99);
+        assert_eq!(Message::read(&ArrayView(&v)), None);
+        assert_eq!(arrays::parse(&format!("{}{}", "[".repeat(5_000), "]".repeat(5_000)), arrays::REPLY), None);
+    }
+
+    #[test]
+    fn a_truncated_envelope_reads_a_prefix_and_never_panics() {
+        let bytes = envelope();
+        for cut in 0..bytes.len() {
+            let events = Event::split(&WireView(&bytes[..cut]));
+            assert!(events.len() <= 4, "cut at {cut}");
+        }
+        // A reply cut anywhere is a fault, never a panic.
+        let reply = format!(")]}}'\n{}", json!([["dfe.t.lt", [], null, [T0.to_string()], 1, true]]));
+        for cut in 0..reply.len() {
+            if reply.is_char_boundary(cut) {
+                let _ = Topics::decode(&reply[..cut]);
+            }
+        }
+        assert!(Topics::decode(&reply).is_ok());
     }
 }

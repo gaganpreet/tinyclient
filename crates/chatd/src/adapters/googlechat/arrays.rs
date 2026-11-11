@@ -635,16 +635,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "field 0"))]
     fn a_field_number_out_of_range_is_not_written() {
-        // Release builds ignore it; debug builds stop at the assertion, which is what a test
-        // of a bug wants. Only the release behaviour is checked here.
-        if cfg!(debug_assertions) {
-            return;
-        }
+        // Field numbers are our constants, never input, so one out of range is a bug: debug
+        // builds stop at the assertion, and release builds leave it out rather than pad a body
+        // with a million `null`s.
         let mut body = Body::new();
         body.int(0, 1);
         body.int(MAX_FIELD + 1, 1);
         assert_eq!(body.finish(), "[]");
+    }
+
+    #[test]
+    fn huge_and_odd_numbers_parse_or_are_refused_never_a_panic() {
+        // Past 64 bits a JSON number is a float, and an int reads it as none. A float too large
+        // for f64 does not parse at all.
+        let v = read("[123456789012345678901234567890,\"-9223372036854775809\",-9223372036854775808,1e2,-0]").unwrap();
+        assert_eq!(field(&v, 1).and_then(int), None);
+        assert_eq!(field(&v, 2).and_then(int), None);
+        assert_eq!(field(&v, 3).and_then(int), Some(i64::MIN));
+        assert_eq!(field(&v, 4).and_then(int), None);
+        // `-0` is read as a float, so not an int; nothing sends it.
+        assert_eq!(field(&v, 5).and_then(int), None);
+        assert_eq!(read("[1e999]"), None);
+        // 18446744073709551615 fits in u64 but not in i64.
+        assert_eq!(int(&json!(u64::MAX)), None);
+        assert_eq!(flag(&json!(u64::MAX)), None);
+        assert_eq!(flag(&json!(-1)), None);
+        // Three hundred digits are a float and no int; a million are past f64 and do not parse.
+        let v = read(&format!("[{}]", "9".repeat(300))).unwrap();
+        assert_eq!(field(&v, 1).and_then(int), None);
+        assert_eq!(read(&format!("[{}]", "9".repeat(1 << 20))), None);
+        // Signs and spaces in a decimal string: a sign is a decimal, a space is not.
+        assert_eq!(int(&json!("+12")), Some(12));
+        assert_eq!(int(&json!(" 12")), None);
+        assert_eq!(int(&json!("")), None);
+    }
+
+    #[test]
+    fn a_reply_with_hostile_shapes_is_a_fault_not_a_panic() {
+        let none = Fault { status: None, code: None };
+        // Wrong types where the error's status and code go are left out, not guessed.
+        let fault = reply(")]}'\n[[\"er\",,,,,\"x\",,,,[9]]]").unwrap_err();
+        assert_eq!(fault, none);
+        // A status past 64 bits.
+        let fault = reply(")]}'\n[[\"er\",,,,,\"99999999999999999999\"]]").unwrap_err();
+        assert_eq!(fault, none);
+        // Junk after the prefix, an object, a string and a number are not messages.
+        for text in [")]}'\n{}", ")]}'\n\"er\"", ")]}'\n7", ")]}'\n]]]", ")]}'\n[[[[[[[["] {
+            assert_eq!(reply(text), Err(none.clone()), "{text:?}");
+        }
+        // Text over the reply limit is refused before it is read.
+        let big = format!(")]}}'\n[[\"dfe.x\",\"{}\"]]", "x".repeat(REPLY.text));
+        assert_eq!(reply(&big), Err(none));
     }
 
     #[test]
