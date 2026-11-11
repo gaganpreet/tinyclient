@@ -50,10 +50,15 @@ use ureq::unversioned::transport::{
 const TICK: Duration = Duration::from_secs(5);
 /// No byte for this long ends the poll: twice the 30000 ms keepalive of V6. If the idle run (§8
 /// L3) shows noops further apart, this becomes twice the measured gap, never shorter.
+/// Source: our own second capture (live findings 2, V8): an idle poll carries a watermark batch
+/// every 20.0-20.9 s, so 60 s is three missed batches and never fires on a healthy stream; the
+/// init reply's keepalive is 30000 ms (live findings 2, L6).
 const SILENCE: Duration = Duration::from_secs(60);
 /// Opening one TCP connection.
 const CONNECT: Duration = Duration::from_secs(15);
 /// The largest chunk, in UTF-16 units. Larger is a protocol error: restart, never grow.
+/// Source: our design (design-v2 §5.3, the long poll: "Chunk cap 1 MiB; bigger -> protocol error
+/// -> `Restart`"), a bound of ours on memory, not a figure Google gives.
 const CHUNK_MAX: usize = 1 << 20;
 /// chooseServer, init and forward replies are a few hundred bytes.
 const REPLY_MAX: u64 = 64 << 10;
@@ -694,7 +699,7 @@ impl Channel {
             .ok_or_else(|| CallError::Restart("Google Chat's live channel sent a chunk that could not be read.".into()))?;
         let mut taken = Taken::default();
         for pair in value.as_array().map(Vec::as_slice).unwrap_or_default() {
-            let Some(id) = pair.get(0).and_then(array_id) else { continue };
+            let Some(id) = pair.get(0).and_then(whole_number) else { continue };
             self.aid = self.aid.max(id);
             let Some(data) = pair.get(1) else { continue };
             read_data(data, &mut taken);
@@ -806,12 +811,12 @@ fn read_data(data: &Value, taken: &mut Taken) {
         Some(Value::Array(outer)) => {
             for group in outer.iter().filter_map(Value::as_array) {
                 for entry in group.iter().filter_map(Value::as_array) {
-                    let watch = entry.first().and_then(array_id);
+                    let watch = entry.first().and_then(whole_number);
                     let payload = entry.get(1).and_then(Value::as_array);
                     let Some(items) = payload.and_then(|payload| payload.get(1)).and_then(Value::as_array) else {
                         let (Some(watch), Some(payload)) = (watch, payload) else { continue };
-                        let accepted = payload.first().and_then(|value| value.get(0)).and_then(array_id);
-                        let batch = payload.get(2).and_then(|value| value.get(0)).and_then(array_id);
+                        let accepted = payload.first().and_then(|value| value.get(0)).and_then(whole_number);
+                        let batch = payload.get(2).and_then(|value| value.get(0)).and_then(whole_number);
                         if let Some(at) = accepted.or(batch).filter(|at| *at > 0) {
                             taken.marks.push((watch, at));
                         } else if payload.get(4).is_some_and(|refusal| !refusal.is_null()) {
@@ -834,8 +839,9 @@ fn read_data(data: &Value, taken: &mut Taken) {
     }
 }
 
-/// An array id: a JSON number, or a decimal string as the positional form sometimes writes ints.
-fn array_id(value: &Value) -> Option<i64> {
+/// A whole number as the channel writes it: a frame's number, a watch's, or a time in µs. The
+/// positional form writes one as a JSON number or as decimal text, so both are read.
+fn whole_number(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.parse().ok(),
@@ -939,12 +945,28 @@ fn random_u32() -> u32 {
     u32::from_le_bytes(bytes) ^ (std::process::id().rotate_left(16))
 }
 
-/// The cache-buster: 12 random lowercase letters and digits.
+/// The cache-buster: two random 31-bit numbers, each written in base 36 with the digits first
+/// (`0-9`, then `a-z`), one after the other. A browser script writes a number in base 36 that
+/// way, so ours looks like the web client's (our captures replaced the value itself).
 fn zx() -> String {
-    let mut bytes = [0u8; 12];
-    let _ = getrandom::fill(&mut bytes);
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
+    let mut text = base36(random_u32() & 0x7fff_ffff);
+    text.push_str(&base36(random_u32() & 0x7fff_ffff));
+    text
+}
+
+/// `n` in base 36, lowercase, digits first: 35 is `z`, 36 is `10`.
+fn base36(mut n: u32) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ASCII digits")
 }
 
 fn dropped(what: &str, err: &dyn std::fmt::Display) -> CallError {
@@ -1712,6 +1734,17 @@ mod tests {
         fn pause(&self, time: Duration) -> bool {
             std::thread::sleep(time.min(self.0.saturating_duration_since(Instant::now())));
             self.stopped()
+        }
+    }
+
+    #[test]
+    fn the_cache_buster_is_base_36_with_the_digits_first() {
+        assert_eq!((base36(0), base36(9), base36(10), base36(35), base36(36)), ("0".into(), "9".into(), "a".into(), "z".into(), "10".into()));
+        assert_eq!(base36(0x7fff_ffff), "zik0zj");
+        for _ in 0..100 {
+            let zx = zx();
+            assert!((2..=12).contains(&zx.len()), "{zx}");
+            assert!(zx.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()), "{zx}");
         }
     }
 
