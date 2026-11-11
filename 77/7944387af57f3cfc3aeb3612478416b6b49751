@@ -1,0 +1,19 @@
+e2e/scenarios/googlechat-signin-send/drive.py
+  s_df8053a480300c::t_02587e5cba94ce 289-291,295,297-298,302-305,312
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "777944387af57f3cfc3aeb3612478416b6b49751",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
