@@ -54,12 +54,12 @@ pub fn rail_width() -> f32 {
 }
 /// Height of the strip that starts every region, level with the traffic lights.
 pub const TOP_BAR: f32 = 52.;
-/// Networks in the order the rail and first launch list them.
-/// A network not yet available comes after the available ones: the first-launch keys move over
-/// the first `AVAILABLE.len()` rows.
-pub const NETWORK_ORDER: [Network; 8] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny, Network::GoogleChat];
+/// Networks in the order the rail and first launch list them. Every list a user sees is built
+/// from this one, so a network that does not work yet stays out of it: Google Chat goes here,
+/// after Messages, when `adapters::googlechat` is joined and `supported` says so.
+pub const NETWORK_ORDER: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
 /// The networks tinyclient signs in to today. The others are shown as coming later.
-pub const AVAILABLE: [Network; 7] = [Network::Discord, Network::Slack, Network::Telegram, Network::Teams, Network::Signal, Network::Messages, Network::Tiny];
+pub const AVAILABLE: [Network; 7] = NETWORK_ORDER;
 
 /// Lets a strip of chrome move the window, as a title bar would. Windows does it all itself
 /// from the drag area: move, snap, double-click to maximize, the window menu. Elsewhere a press
@@ -1389,6 +1389,13 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_chat_is_in_no_list_until_it_works() {
+        assert!(!NETWORK_ORDER.contains(&Network::GoogleChat));
+        assert!(!AVAILABLE.contains(&Network::GoogleChat));
+        assert!(!crate::gui::signin::welcome::phone_networks().any(|network| network == Network::GoogleChat));
+    }
 
     #[test]
     fn discord_columns_keep_a_readable_conversation_and_yield_to_narrow_windows() {
