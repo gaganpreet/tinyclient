@@ -6,7 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Networks &amp; terms · tinyclient docs</title>
-<meta name="description" content="What tinyclient supports on Slack, Discord, Telegram, Microsoft Teams, Signal, Android Messages and a Tiny server, and how each network treats third-party clients.">
+<meta name="description" content="What tinyclient supports on Slack, Discord, Telegram, Microsoft Teams, Signal, Android Messages, Google Chat and a Tiny server, and how each network treats third-party clients.">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="https://tinyclient.io/docs/networks.html">
 <link rel="ai-catalog" href="/.well-known/ai-catalog.json">
@@ -60,7 +60,7 @@
     <h1>Networks &amp; terms</h1>
     <p class="lede">What tinyclient does on each network, and how each network treats third-party clients, so you can decide for yourself.</p>
 
-    <p>tinyclient is an independent project. It is not made or endorsed by Slack, Discord, Telegram, Microsoft, Signal or Google. Six of those networks are in the app, and so is a <a href="../tinyserver.html">Tiny server</a> someone runs for their own community, with tinyclient as its app. The goal is parity with each official client; the gaps below are the current ones. A Tiny server has no official app and no third-party terms of that kind.</p>
+    <p>tinyclient is an independent project. It is not made or endorsed by Slack, Discord, Telegram, Microsoft, Signal or Google. Seven networks of theirs are in the app, and so is a <a href="../tinyserver.html">Tiny server</a> someone runs for their own community, with tinyclient as its app. The goal is parity with each official client; the gaps below are the current ones. A Tiny server has no official app and no third-party terms of that kind.</p>
 
     <ul class="net-terms">
       <li class="term" id="slack">
@@ -149,6 +149,20 @@
           </table>
         </div>
       </li>
+      <li class="term" id="google-chat">
+        <div class="term-head"><img src="../assets/networks/google-chat.svg" alt="" width="22" height="22"><h2>Google Chat</h2></div>
+        <p>Personal Google accounts and Workspace accounts. tinyclient signs in with the cookies of a real Google sign-in in Chrome, Edge or Chromium, and talks to the services the Chat web client uses. That is not an official API: Google does not publish it for this and can change it, which can break Google Chat here until we catch up. Google&rsquo;s public Chat API is for apps an organization approves, so it is not used. The cookies are kept in the system credential store, like every other session. A Workspace account follows its organization&rsquo;s policy, and its administrators can see the session, as they see a browser&rsquo;s. tinyclient sends no activity reports, so Google may show you as away while only tinyclient is open.</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Google Chat support">
+          <table>
+            <tbody>
+            <tr><th scope="row">Sign-in</th><td>Continue with Google: Google&rsquo;s own sign-in page in Chrome, Edge or Chromium</td></tr>
+            <tr><th scope="row">Reading</th><td>Spaces, group conversations and direct messages, live. Older history as you scroll up. Read marks from your other devices. Files are not shown yet.</td></tr>
+            <tr><th scope="row">Writing</th><td>Text and read marks. Replies in a thread, reactions, edit, delete, files and typing are not built yet.</td></tr>
+            <tr><th scope="row">Calls</th><td>Not built</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </li>
     </ul>
 
     <h2 id="tiny">Tiny server</h2>
@@ -178,6 +192,7 @@
       <li>Video and screen share on Discord, Slack, Teams, Telegram, Signal and Messages. A Tiny room already shows one picture. The camera sends on Windows only, and screen share does not send on Wayland. Recording a voice message is not built. Voice messages from Telegram and Discord play, with their waveform.</li>
       <li>Signal photos, files, safety numbers and calls. A contact&rsquo;s new identity key is trusted automatically until safety numbers are shown.</li>
       <li>Teams personal accounts. Calls and meetings open in Teams.</li>
+      <li>Google Chat replies in a thread, reactions, edits and deletes, files, typing and calls.</li>
       <li>Discord stage channels, Telegram secret chats, and Slack huddles inside tinyclient. Their buttons open the official app.</li>
     </ul>
     <p>Day-to-day use of the window, shortcuts and updates: <a href="using.html">Using tinyclient</a>. The project is early. Join the <a href="https://discord.gg/kJHK7BNvJP">Discord</a>, or <a href="contributing.html">send a change</a>.</p>
@@ -190,7 +205,7 @@
 <footer class="site-footer">
   <div class="wrap">
     <div class="fine">
-      <p>tinyclient is open source under the MIT license; a <code>chatd</code> built with Signal support is a combined work under the AGPL-3.0. Not affiliated with Slack, Discord, Telegram, Microsoft, Signal or Google; network icons from <a href="https://github.com/homarr-labs/dashboard-icons">Dashboard Icons</a> (Apache-2.0).</p>
+      <p>tinyclient is open source under the MIT license; a <code>chatd</code> built with Signal support is a combined work under the AGPL-3.0. Not affiliated with Slack, Discord, Telegram, Microsoft, Signal or Google; network icons from <a href="https://github.com/homarr-labs/dashboard-icons">Dashboard Icons</a> (Apache-2.0), except Google Chat&rsquo;s, which is our own.</p>
       <p>This website sets no cookies, runs no analytics and loads nothing from any other site. Cloudflare Pages hosts it and can see your request the way any web server can.</p>
     </div>
   </div>

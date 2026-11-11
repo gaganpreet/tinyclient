@@ -10,9 +10,12 @@ Sign-in, first run, accounts, sign-out. Settings are `09-settings.md`. Researche
 | Teams | Microsoft's login page, then the Teams chat token. Personal accounts and work accounts whose tenant allows this client. | A tenant that requires a compliant device or an approved app fails on Microsoft's own page. Say so, and do not retry in a loop. |
 | Signal | QR from Linked devices. | The phone stays in the pair. |
 | Messages | Continue with Google in an isolated Chrome, Edge, or Chromium window, then the matching emoji on the phone. | The phone is the account and has to stay online. |
+| Google Chat | The sheet's Continue with Google opens an isolated Chrome, Edge, or Chromium window on Google's own sign-in page. The helper prints the cookies that browser would send to chat.google.com; chatd loads Chat once with them to learn the account, and only then keeps them in the credential store. | Personal Google accounts and Workspace accounts. A Workspace's own policy applies, and its administrators can see the session as they see a browser's. |
 | Tiny | System browser. Invite code, or the host for an account that already exists. PKCE, one-shot loopback. The provider name comes from the server. | Whoever that server invited. Another server is added beside the first. |
 
 Messages uses the same Google account as the phone. There is no phone number to type. Google account and emoji pairing replaces QR onboarding ([Google setup](https://support.google.com/messages/answer/7611075)). Google does not publish the relay protocol and can change it. Gaia/UKEY2 field layout checked against [mautrix-gmessages](https://github.com/mautrix/gmessages/tree/main/pkg/libgm). Crypto vectors, stream parsing, cancellation, and a scripted phone cover the adapter. A real pair has not been run [U].
+
+Google Chat uses the services the Chat web client uses, which Google does not publish for this and can change. Google's public Chat API is for apps an organization approves, so it is not used. The adapter's requests follow our own captures of the web client; the decisions and their evidence are at the top of `crates/chatd/src/adapters/googlechat.rs`. A local fake of chat.google.com covers sign-in, the live channel, history, sending and read marks (`crates/chatd/tests/googlechat.rs`, and the e2e scenario `googlechat-signin-send`). A long run on a real account has not been done [U].
 
 Telegram is grammers in this process, not TDLib. The comparison that chose it is the comment at the top of `crates/chatd/src/adapters/telegram.rs`. Secret chats are out.
 
@@ -88,7 +91,7 @@ Signing out of one account removes that account's session material and its rows.
 | # | P | Story | Observable check |
 | --- | --- | --- | --- |
 | 1 | P0 | I double-click tinyclient and it works. I never start a daemon. | With no chatd running, launching the app yields a `status` answer on the socket within 1 s. |
-| 2 | P0 | On first launch I can add Discord, Slack, Telegram, Teams, Signal, Messages, and a Tiny server. Signed-out networks are not a row of dead icons. Tiny is add-a-server. | Fresh data dir: the rail is Inbox, People, and add. `status` can report a network `SignedOut` without a rail icon for it. |
+| 2 | P0 | On first launch I can add Discord, Slack, Telegram, Teams, Signal, Messages, Google Chat, and a Tiny server. Signed-out networks are not a row of dead icons. Tiny is add-a-server. | Fresh data dir: the rail is Inbox, People, and add. `status` can report a network `SignedOut` without a rail icon for it. |
 | 3 | P0 | I sign in to one network and see real conversations without restarting. | After the login window closes, the conversation list is non-empty within 5 s and the first open returns messages. |
 | 4 | P0 | Networks I have not added stay out of my way: one add button, not a dead icon per network. | With only Discord signed in, the rail is Inbox, People, Discord, and add. |
 | 5 | P0 | I close the sign-in window and nothing changes. | Login exits 1; `status` is identical to before; no keychain item is written. |
@@ -116,6 +119,7 @@ Signing out of one account removes that account's session material and its rows.
 | Discord | Password change, "log out all devices", or Discord's own lock [U]. A sign-in from a new location may need an emailed approval first; the login page says so and I approve it in my mail, then press Log in again. | Story 7. |
 | Slack | Workspace session-duration policy set by its admins [U on the range], SSO re-auth, or remote sign-out. One workspace can expire while the others stay up. | Story 7, naming the workspace. Re-sign-in must replace that workspace's token only. |
 | Telegram | I terminate it from another device, or Telegram's inactivity timer (6 months by default, user-set) [U]. | Story 7. New sign-in also raises a login alert in my other Telegram apps; expected. |
+| Google Chat | Password change, "sign out of all other sessions" in the Google account, a Workspace admin ending the session, or cookies Google stops renewing [U on how long they last with only tinyclient using them]. Google may first ask to confirm it is you; chatd then stops calling until the next sign-in. | Story 7. A confirmation Google wants is said in words, with no retry. |
 | Teams | Refresh token unused for 90 days, password change, admin revocation, or a tenant sign-in-frequency policy [U on typical values]. The skype token is short and renewed silently [U on its life]. | Story 7. If renewal fails on policy, story 14. |
 
 ## Packaging
@@ -131,6 +135,7 @@ There is no open-at-login switch (`G1`). Closing the window's effect on chatd is
 ## Uncertainties
 
 - Slack Enterprise Grid (`localConfig_v2.teams` empty, rotating tokens) was not re-tested. One 2026 report describes that shape [V that the report exists, U that it is general]. The probe reads that key.
+- Google Chat: how long the cookies last with only tinyclient using them, and whether a Workspace account that opens Chat inside Gmail signs in, have not been checked [U].
 - A live Messages pair has not been run [U]. The Google-and-emoji flow and the adapter tests are in the tree.
 - `keep_connected` dropping every Slack workspace when one token dies was not re-read. The keychain item is still one per network.
 - Notarization was not checked. A second Discord or Telegram login was not found as its own keychain account.

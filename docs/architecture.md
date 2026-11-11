@@ -14,7 +14,7 @@ How the processes fit together and who may edit what. The contract itself is the
 
 `notifier` (`crates/notifier`) is a library, not a process and not an adapter. chatd decides what to post (`chatd/src/notify.rs`) and the library shows it. The window reports focus and draws the taskbar or Dock count. Tests use `notifier::Fake`.
 
-Seven adapters ship, one per `Network::ALL`, started from `adapters::start`: Discord, Slack, Telegram, Teams, Signal, Messages (Google Messages paired from the phone), and Tiny. `adapters/tiny_bots.rs` is a REST helper an owner uses to create and revoke a Tiny server's application bots. It is not an adapter and has no `start`.
+Eight adapters ship, one per `Network::ALL`, started from `adapters::start`: Discord, Slack, Telegram, Teams, Signal, Messages (Google Messages paired from the phone), Google Chat (a personal or Workspace Google account, through the services the Chat web client uses), and Tiny. `adapters/tiny_bots.rs` is a REST helper an owner uses to create and revoke a Tiny server's application bots. It is not an adapter and has no `start`.
 
 ## Contract in brief (`crates/protocol`)
 
@@ -145,6 +145,12 @@ for the network, one account per server, and `TinyLocalServers` reads those orig
   `GET /callback`. The one-time code and the verifier go to `POST /v1/auth/token`, whose answer is
   saved as every Tiny session is. The sheet shows `SignInStep::Browser` meanwhile; Cancel closes
   the listener (`adapters/tiny/signin.rs`, `adapters/tiny/browser.rs`).
+- **Google Chat sign-in** is the sheet's too. `SignInAnswer` with `OpenBrowser` runs
+  `tinyclient-login googlechat`, which opens Chrome, Edge or Chromium on Google's own sign-in page
+  and prints the cookies the browser would send to chat.google.com, its user agent and its
+  language. chatd loads Chat once with them to learn the account id, and only then keeps the
+  session (`adapters/googlechat/signin.rs`). `SignIn` (the helper-window path) refuses Google
+  Chat, since what that helper prints is not yet a session.
 - **People search** is debounced in the server: a query of at least 2 characters goes to the
   connected accounts of the request's network 400 ms after it last changed, the newest only, and
   the same query is not sent to an account twice within a minute. The adapter says
@@ -405,6 +411,7 @@ WebM: stills.
 | Slack | play (`thumb_*_gif`) | none: Slack has no GIF search of its own (its Giphy is a slash-command app) |
 | Teams | Giphy button GIFs play (Giphy's host, nothing else outside Teams) | none: no search Teams documents |
 | Signal | not yet | none |
+| Google Chat | not yet: files are not shown | none |
 
 | Network | Voice messages | Audio files | Video, MP4 GIFs |
 |---|---|---|---|
@@ -413,18 +420,20 @@ WebM: stills.
 | Slack | play inline (clips with `audio_wave_samples`) | play inline | system player |
 | Teams | none sent as such | file row; SharePoint and OneDrive files cannot be fetched yet | file row, same |
 | Signal | not yet: attachments are not fetched or decrypted | not yet | not yet |
+| Google Chat | not yet | not yet | not yet |
 
 ## The demo (`chatd --seed-demo`, `chatd/src/demo*`)
 
 Invented data in a scratch `TINYCLIENT_DIR`, and an adapter with no network behind it
-(`demo/adapter.rs`) that answers for the seven demo accounts (Discord, two Slack workspaces,
-Telegram, Teams, Signal, and one Tiny server, "Night Shift", with voice channels): a send is accepted, files "upload" from their paths with progress and can be
+(`demo/adapter.rs`) that answers for the eight demo accounts (Discord, two Slack workspaces,
+Telegram, Teams, Signal, one Tiny server, "Night Shift", with voice channels, and Google Chat as
+Ada Example, with a flat space, a threaded space and a direct message): a send is accepted, files "upload" from their paths with progress and can be
 cancelled, a reaction toggles, edit and delete work, a friend request can be answered, our
 presence set, a typed profile, a conversation's and a Space's info, a member list, pinned
 messages, a shared-media search and the pickers' catalogs read, a mute set, a group left, a DM
 closed, rows with no preview filled when on screen, and a call in a voice channel puts us among
 its occupants. What each account holds is listed at the top of `demo.rs` (`demo/telegram.rs`,
-`demo/teams.rs`, `demo/signal.rs`, `demo/polish.rs` for this round). Its portraits, icons and
+`demo/teams.rs`, `demo/signal.rs`, `demo/googlechat.rs`, `demo/polish.rs` for this round). Its portraits, icons and
 photographs are files in `demo/photos/`, read when seeding and credited in `demo/photos/CREDITS.md`. The server's own tests use it as their network
 (`tests/e2e.rs`, `tests/calls.rs`, `tests/polish.rs`). Variants, comma separated: `live`,
 `expired`, `many` (50 Discord servers), `attention`, `reconnecting`. `TINYCLIENT_DEMO_VOICE` hands
@@ -470,7 +479,8 @@ Tests go in your own files or a new `tests/<slice>.rs`. A gap in the contract is
 - Never run `chatd` without `TINYCLIENT_DIR`. A scratch directory never reads the keychain; a test
   hands an adapter its session in `TINYCLIENT_SESSION_DISCORD` / `TINYCLIENT_SESSION_SLACK` and points
   it at a local fake with `TINYCLIENT_DISCORD_API`, `TINYCLIENT_DISCORD_GATEWAY`, `TINYCLIENT_SLACK_API`,
-  `TINYCLIENT_SLACK_SOCKET`. Telegram and Signal have no HTTP to fake: `TINYCLIENT_TELEGRAM_FAKE` and
+  `TINYCLIENT_SLACK_SOCKET`; Google Chat's tests put one fake behind `TINYCLIENT_GOOGLECHAT_API` and
+  hand the session in `TINYCLIENT_SESSION_GOOGLECHAT`. Telegram and Signal have no HTTP to fake: `TINYCLIENT_TELEGRAM_FAKE` and
   `TINYCLIENT_SIGNAL_FAKE` put a scripted wire under the adapter instead (`adapters/*/fake.rs`). In a scratch directory `SignIn` runs only a helper the test names in
   `TINYCLIENT_LOGIN`, and a session an adapter saves goes to `session.<network>` in that directory.
 - Slices F, G and H share the `chatd` crate, and A to E the `tinyclient` crate: someone else's
