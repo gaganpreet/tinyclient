@@ -1,0 +1,30 @@
+crates/chatd/src/adapters/tiny/direct_prove.rs
+  s_df8053a480300c::t_568899317258af 110,116
+crates/chatd/src/session.rs
+  s_df8053a480300c::t_568899317258af 221,323
+crates/protocol/src/lib.rs
+  s_df8053a480300c::t_568899317258af 137-147,2348-2357
+  s_df8053a480300c::t_7c576971ad4e2f 2358
+crates/chatd/src/blobs.rs
+  s_df8053a480300c::t_568899317258af 111,124,703
+crates/chatd/src/server.rs
+  s_df8053a480300c::t_568899317258af 1705,1731
+crates/chatd/src/adapters/tiny.rs
+  s_df8053a480300c::t_568899317258af 1733
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "caeb222498df25cd8b1d183bdcfd617ee565585d",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
