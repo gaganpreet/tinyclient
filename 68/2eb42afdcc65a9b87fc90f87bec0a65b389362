@@ -1,0 +1,51 @@
+crates/chatd/tests/fixtures/googlechat/README.md
+  s_df8053a480300c::t_ecdd332ef3db0b 13,23,38
+crates/chatd/src/adapters/googlechat/sync.rs
+  s_df8053a480300c::t_5f84b76545b5eb 53-54,161,318,324,535,621
+  s_df8053a480300c::t_31367f5b444ee1 13-14,201-204,239-240,568
+  s_df8053a480300c::t_245bf95ed0a7f6 452,459,463,465,467-468,471-472,474,539,571-572,604
+crates/chatd/tests/support/googlechat_fake.rs
+  s_df8053a480300c::t_692c6c739beb32 48
+  s_df8053a480300c::t_ecdd332ef3db0b 49,51
+  s_df8053a480300c::t_5f84b76545b5eb 186,188,806,1190,1342,1404
+crates/chatd/src/adapters/googlechat.rs
+  s_df8053a480300c::t_5f84b76545b5eb 219-220,307,470,491,576-577,765,767,772,784,786,791
+  s_df8053a480300c::t_fddd566101c6ee 114-116
+crates/chatd/src/adapters/googlechat/channel.rs
+  s_df8053a480300c::t_5f84b76545b5eb 503,623,665
+crates/chatd/src/adapters/googlechat/send.rs
+  s_df8053a480300c::t_5f84b76545b5eb 5-6,101
+crates/chatd/src/adapters/googlechat/convert.rs
+  s_df8053a480300c::t_31367f5b444ee1 289
+  s_df8053a480300c::t_5f84b76545b5eb 141,248,288,461
+crates/chatd/src/adapters/googlechat/arrays.rs
+  s_df8053a480300c::t_5f84b76545b5eb 223,324,697
+crates/chatd/src/adapters/googlechat/schema.rs
+  s_df8053a480300c::t_7732713ce23346 251-253,261,263,279-280,283,298,304,1432,1475
+  s_df8053a480300c::t_5f84b76545b5eb 6-7,299,305,320-322,328,331,358-359,396,476,502,517,531,701,707,710,712-713,715,728,737-738,769,781-782,794,811,858,860,863,894,901,907,909,925,927,983,1002,1016,1216,1286,1303,1312,1368,1370,1379,1411,1422,1429,1471,1561,1683,1686,1694,1703,1711-1712,1721,1729,1769
+  s_df8053a480300c::t_76f80a956cea4c 1396
+  s_df8053a480300c::t_05e59d2545751e 162,783,875,912,920,930,934,1245,1264,1266,1270,1772-1773,1775
+  s_df8053a480300c::t_82f80d7a9dbf2d 163,218-220,225,617,646,698-699,702-704
+  s_df8053a480300c::t_3252f07050d3bc 289-290
+crates/chatd/tests/googlechat.rs
+  s_df8053a480300c::t_edbd61be799f6b 511,1103
+  s_df8053a480300c::t_ecdd332ef3db0b 21,513,1104,1107,1111
+  s_df8053a480300c::t_5f84b76545b5eb 139,584-585,588
+  s_df8053a480300c::t_05e59d2545751e 589,592-593,595
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "682eb42afdcc65a9b87fc90f87bec0a65b389362",
+  "prompts": {},
+  "sessions": {
+    "s_df8053a480300c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "85e8bebb-ec52-433e-883f-3f194897cd4b",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gaganpreet Arora <me@gaganpreet.in>"
+    }
+  }
+}
